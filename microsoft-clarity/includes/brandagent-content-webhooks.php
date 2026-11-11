@@ -132,50 +132,18 @@ function brandagent_build_content_item( $post ) {
 }
 
 /**
- * Sign and fire a content webhook to the backend. Non-blocking (fire-and-forget) on the hot path so
- * saving a post is never delayed by the round-trip. blocking=false still surfaces *immediate* failures
- * (invalid URL, DNS, SSL/transport init) as WP_Error; when that happens we enqueue a durable WP-Cron
- * retry (brandagent_retry_content_webhook) so a transient outage at save time doesn't silently diverge
- * the backend index. Failures that only appear mid-flight (server 5xx, network drop after send) are
- * invisible to a non-blocking call and are recovered by a later edit or full reconciliation.
- * Authenticated with the dedicated WordPress HMAC scheme via brandagent_wordpress_build_signed_headers()
- * (X-WordPress-* headers + per-request nonce), which the backend's WordPressHmac auth handler validates.
+ * Persist delivery for WP-Cron so even the first attempt can inspect the HTTP response without
+ * delaying a post save. The public request body and WordPress HMAC contract stay the same.
  *
  * @param string $event One of 'created', 'updated', 'deleted'.
  * @param string $body  JSON request body.
  * @return void
  */
-function brandagent_dispatch_content_webhook( $event, $body ) {
-	$secret = brandagent_get_hmac_secret();
-	if ( ! $secret ) {
+function brandagent_dispatch_content_webhook( $event, $body, $revision_time = null ) {
+	if ( ! brandagent_content_webhooks_enabled() ) {
 		return;
 	}
-
-	$backend = BrandAgent_Config::get_backend_base_url();
-	if ( empty( $backend ) ) {
-		brandagent_log( 'BrandAgent Content Webhook: no backend URL; skipping', array( 'event' => $event ) );
-		return;
-	}
-
-	list( $url, $headers ) = brandagent_build_content_webhook_request( $event, $body, $backend );
-
-	$result = wp_remote_post( $url, array(
-		'timeout'  => 1,
-		'blocking' => false,
-		'headers'  => $headers,
-		'body'     => $body,
-	) );
-
-	if ( is_wp_error( $result ) ) {
-		brandagent_log(
-			'BrandAgent Content Webhook: immediate send failure; scheduling retry',
-			array( 'event' => $event, 'error' => $result->get_error_message() )
-		);
-		brandagent_schedule_content_webhook_retry( $event, $body, 1 );
-		return;
-	}
-
-	brandagent_log( 'BrandAgent Content Webhook: dispatched', array( 'event' => $event ) );
+	brandagent_schedule_content_webhook_retry( $event, $body, 1, 0, $revision_time );
 }
 
 /**
@@ -207,73 +175,216 @@ function brandagent_build_content_webhook_request( $event, $body, $backend ) {
 }
 
 /**
- * Enqueue a single durable WP-Cron retry for a content webhook, de-duplicated on (event, body, attempt)
- * so an identical pending retry is never double-queued.
- *
- * The rendered post body is parked in a transient and only its key is placed in the cron args. WP-Cron
- * stores scheduled events in the `cron` option, which is autoloaded and unserialized on every page load;
- * putting a 60 KB+ rendered post body there — multiplied across a bulk edit or import queued during a
- * backend outage — bloats autoloaded options into the megabytes and can breach the object-cache item
- * ceiling for alloptions, degrading the whole site. The transient is non-autoloaded, so it costs nothing
- * on the hot path, and its key is derived from the same (event, body, attempt) tuple, so dedup is
- * unchanged. TTL is a full day — well past the ~15-minute retry chain — so the snapshot outlives it.
+ * Persist outside the autoloaded cron option and outside cache-evictable transients. Cron holds only
+ * a small key. Keep one snapshot across attempts, with a one-day cleanup job and a per-post pointer
+ * so a pending older save cannot supersede a later edit/delete (even within the same second).
  *
  * @param string $event   One of 'created', 'updated', 'deleted'.
  * @param string $body    JSON request body — the snapshot to redeliver.
  * @param int    $attempt Attempt number this scheduled delivery represents (>= 1).
  * @param int    $delay   Seconds to wait before the retry fires.
- * @return void
+ * @return bool Whether the snapshot and delivery job were persisted.
  */
-function brandagent_schedule_content_webhook_retry( $event, $body, $attempt, $delay = MINUTE_IN_SECONDS ) {
-	$body_key = 'brandagent_cw_' . md5( $event . $body . (int) $attempt );
-	set_transient( $body_key, $body, DAY_IN_SECONDS );
+function brandagent_schedule_content_webhook_retry( $event, $body, $attempt, $delay = MINUTE_IN_SECONDS, $revision_time = null, $expected_pending = null ) {
+	$item = json_decode( $body, true );
+	if ( ! is_array( $item ) || empty( $item['id'] ) || ! in_array( $event, array( 'created', 'updated', 'deleted' ), true ) ) {
+		brandagent_log( 'BrandAgent Content Webhook: invalid pending payload', array( 'event' => $event ) );
+		return false;
+	}
+	$connection = hash( 'sha256', brandagent_get_connected_store_url() . "\n" . brandagent_get_hmac_secret() );
+	$body_key = 'brandagent_cw_' . md5( $connection . $event . $body );
+	$revision_time = null === $revision_time ? microtime( true ) : $revision_time;
+	$revision = ( isset( $item['modified'] ) ? $item['modified'] : gmdate( 'c', (int) $revision_time ) ) . '|' . sprintf( '%020.6F', $revision_time ) . '|' . $body_key;
+	$previous = get_option( $body_key );
+	if ( ( is_array( $expected_pending ) && $previous !== $expected_pending ) || ( false === $expected_pending && false !== $previous ) ) {
+		return false;
+	}
+	$is_retry = (int) $attempt > 1 && is_array( $previous );
+	if ( $is_retry && ( false === $previous['body'] || $previous['expires'] <= time() ) ) {
+		return false;
+	}
+	$expires = $is_retry ? $previous['expires'] : time() + DAY_IN_SECONDS;
+	// Secure cleanup before persisting a potentially large snapshot. Retries keep the original expiry.
+	$cleanup_args = array( $body_key );
+	if ( wp_next_scheduled( 'brandagent_expire_content_webhook', $cleanup_args ) !== $expires ) {
+		wp_clear_scheduled_hook( 'brandagent_expire_content_webhook', $cleanup_args );
+		wp_schedule_single_event( $expires, 'brandagent_expire_content_webhook', $cleanup_args );
+	}
+	if ( ! wp_next_scheduled( 'brandagent_expire_content_webhook', $cleanup_args ) ) {
+		brandagent_log( 'BrandAgent Content Webhook: cleanup scheduling failed', array( 'event' => $event ) );
+		return false;
+	}
+	$pending = array(
+		'body'       => $body,
+		'post_id'    => (int) $item['id'],
+		'expires'    => $expires,
+		'connection' => $connection,
+		'revision'   => $revision,
+	);
+	// An active retry must not rewrite a newer same-body delivery while an HTTP attempt is in flight.
+	if ( $is_retry ) {
+		$pending = $previous;
+	} elseif ( ! add_option( $body_key, $pending, '', false ) ) {
+		// Legacy migration can create a delivery, but cannot adopt or overwrite a newer save.
+		if ( false === $expected_pending || ( get_option( $body_key ) !== $pending && ! update_option( $body_key, $pending, false ) ) ) {
+			brandagent_log( 'BrandAgent Content Webhook: pending persistence failed', array( 'event' => $event ) );
+			return false;
+		}
+	}
+	if ( 1 === (int) $attempt ) {
+		global $wpdb;
+		$latest_key = 'brandagent_cw_latest_' . (int) $item['id'];
+		// Atomic ordering prevents an overlapping older save from replacing a newer pending revision.
+		$written = $wpdb->query( $wpdb->prepare(
+			"INSERT INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no') ON DUPLICATE KEY UPDATE option_value = GREATEST(option_value, VALUES(option_value))",
+			$latest_key, $revision
+		) );
+		wp_cache_delete( $latest_key, 'options' );
+		wp_cache_delete( 'notoptions', 'options' );
+		if ( false === $written || substr( (string) get_option( $latest_key ), -strlen( $body_key ) ) !== $body_key ) {
+			brandagent_log( 'BrandAgent Content Webhook: pending revision persistence failed', array( 'event' => $event ) );
+			brandagent_clear_content_webhook_retry( $body_key, $pending );
+			return false;
+		}
+	}
 
-	$args = array( $event, $body_key, (int) $attempt );
+	$args = array( $event, $body_key, (int) $attempt, $pending['revision'] );
 	if ( ! wp_next_scheduled( 'brandagent_retry_content_webhook', $args ) ) {
 		wp_schedule_single_event( time() + (int) $delay, 'brandagent_retry_content_webhook', $args );
 	}
+	$scheduled = (bool) wp_next_scheduled( 'brandagent_retry_content_webhook', $args );
+	if ( ! $scheduled ) {
+		brandagent_log( 'BrandAgent Content Webhook: scheduling failed', array( 'event' => $event, 'attempt' => (int) $attempt ) );
+		brandagent_clear_content_webhook_retry( $body_key, $pending );
+		return false;
+	}
+	return true;
 }
 
 /**
- * WP-Cron handler: redeliver a content webhook that failed to send, with exponential backoff.
- *
- * Unlike the hot-path dispatch this runs in cron with no user request to delay, so it sends blocking and
- * inspects the HTTP status. Headers are re-signed on each attempt (fresh timestamp + nonce) because the
- * WordPressHmac scheme only accepts signatures inside a short timestamp window — replaying stale headers
- * would fail. The redelivered body is the snapshot captured when the change happened; the backend upserts
- * by deterministic id, so a redelivered create/update converges the index and a redelivered delete of an
- * already-removed doc is a safe no-op.
- *
- * @param string $event   One of 'created', 'updated', 'deleted'.
- * @param string $body_key Transient key under which the JSON request body snapshot is parked.
- * @param int    $attempt Attempt number, starting at 1.
- * @return void
+ * Remove a completed/expired snapshot and its latest-revision pointer without clearing a newer save.
  */
-function brandagent_retry_content_webhook( $event, $body_key, $attempt = 1 ) {
-	// Re-check the same gate as the initial dispatch: a store that disconnected or became a WooCommerce
-	// store between scheduling and firing must not deliver.
-	if ( ! brandagent_content_webhooks_enabled() ) {
+function brandagent_clear_content_webhook_retry( $body_key, $expected_pending = null ) {
+	if ( ! preg_match( '/^brandagent_cw_[a-f0-9]{32}$/', $body_key ) ) {
+		return;
+	}
+	$pending = null === $expected_pending ? get_option( $body_key ) : $expected_pending;
+	global $wpdb;
+	$body = is_array( $pending ) ? $pending['body'] : get_transient( $body_key );
+	$item = is_string( $body ) ? json_decode( $body, true ) : null;
+	// Retain a tiny completed marker until expiry. Clearing the latest pointer immediately would let
+	// an older same-second save retry after this successful delivery and become current again.
+	if ( is_array( $pending ) && $pending['expires'] > time() ) {
+		$expected_value = maybe_serialize( $pending );
+		$pending['body'] = false;
+		$wpdb->query( $wpdb->prepare(
+			"UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND option_value = %s",
+			maybe_serialize( $pending ), $body_key, $expected_value
+		) );
+		wp_cache_delete( $body_key, 'options' );
 		delete_transient( $body_key );
 		return;
 	}
+	$post_id = is_array( $pending ) ? $pending['post_id'] : ( is_array( $item ) && isset( $item['id'] ) ? $item['id'] : 0 );
+	$latest_key = 'brandagent_cw_latest_' . (int) $post_id;
+	$latest = $post_id ? get_option( $latest_key ) : false;
+	if ( is_array( $pending ) ) {
+		// Do not expire a new same-body delivery that replaced this record after our read.
+		$deleted = $wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value = %s", $body_key, maybe_serialize( $pending ) ) );
+		wp_cache_delete( $body_key, 'options' );
+		if ( ! $deleted ) {
+			return;
+		}
+	}
+	if ( $post_id ) {
+		if ( substr( (string) $latest, -strlen( $body_key ) ) === $body_key ) {
+			$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value = %s", $latest_key, $latest ) );
+			wp_cache_delete( $latest_key, 'options' );
+		}
+	}
+	delete_transient( $body_key );
+}
+/** An already-running old cleanup job must not complete a renewed same-body delivery. */
+function brandagent_expire_content_webhook( $body_key ) {
+	$pending = get_option( $body_key );
+	if ( ! is_array( $pending ) ) {
+		return;
+	}
+	if ( $pending['expires'] > time() ) {
+		$args = array( $body_key );
+		if ( wp_next_scheduled( 'brandagent_expire_content_webhook', $args ) !== $pending['expires'] ) {
+			wp_clear_scheduled_hook( 'brandagent_expire_content_webhook', $args );
+			wp_schedule_single_event( $pending['expires'], 'brandagent_expire_content_webhook', $args );
+		}
+		return;
+	}
+	brandagent_clear_content_webhook_retry( $body_key, $pending );
+}
+add_action( 'brandagent_expire_content_webhook', 'brandagent_expire_content_webhook', 10, 1 );
 
-	// The snapshot is parked in a transient rather than in the cron args (which live in the autoloaded
-	// `cron` option). If it expired, the change is recovered by a later edit or a full reconciliation,
-	// same as any other dropped attempt.
-	$body = get_transient( $body_key );
+/** Remove this site's pending deliveries and non-autoloaded snapshots on uninstall. */
+function brandagent_delete_content_webhook_retries() {
+	foreach ( (array) _get_cron_array() as $timestamp => $hooks ) {
+		foreach ( array( 'brandagent_retry_content_webhook', 'brandagent_expire_content_webhook' ) as $hook ) {
+			if ( isset( $hooks[ $hook ] ) ) {
+				foreach ( $hooks[ $hook ] as $job ) {
+					wp_unschedule_event( $timestamp, $hook, $job['args'] );
+				}
+			}
+		}
+	}
+	global $wpdb;
+	$names = $wpdb->get_col( $wpdb->prepare( "SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s", $wpdb->esc_like( 'brandagent_cw_' ) . '%' ) );
+	foreach ( $names as $name ) {
+		delete_option( $name );
+	}
+}
+
+/** Deliver in cron with fresh HMAC headers, checking visibility and supersession before every attempt. */
+function brandagent_retry_content_webhook( $event, $body_key, $attempt = 1, $delivery_revision = null ) {
+	if ( ! preg_match( '/^brandagent_cw_[a-f0-9]{32}$/', $body_key ) || ! in_array( $event, array( 'created', 'updated', 'deleted' ), true ) ) {
+		return;
+	}
+	$pending = get_option( $body_key );
+	// Legacy transient jobs have three arguments; new jobs own only their scheduled revision.
+	if ( null !== $delivery_revision && ( ! is_array( $pending ) || ! isset( $pending['revision'] ) || $pending['revision'] !== $delivery_revision ) ) {
+		return;
+	}
+	// Re-check the same gate as the initial dispatch: a store that disconnected or became a WooCommerce
+	// store between scheduling and firing must not deliver.
+	if ( ! brandagent_content_webhooks_enabled() ) {
+		brandagent_clear_content_webhook_retry( $body_key, $pending );
+		return;
+	}
+
+	// Consume retries scheduled before the plugin upgrade as well as new durable options.
+	$body = is_array( $pending ) ? $pending['body'] : get_transient( $body_key );
 	if ( false === $body ) {
+		return;
+	}
+	$connection = hash( 'sha256', brandagent_get_connected_store_url() . "\n" . brandagent_get_hmac_secret() );
+	$item = json_decode( $body, true );
+	$post = is_array( $item ) && ! empty( $item['id'] ) ? get_post( (int) $item['id'] ) : null;
+	$latest = is_array( $item ) && ! empty( $item['id'] ) ? get_option( 'brandagent_cw_latest_' . (int) $item['id'] ) : false;
+	$public = $post instanceof WP_Post && 'publish' === $post->post_status && brandagent_content_webhook_eligible_post( $post );
+	if ( ! is_array( $item ) || empty( $item['id'] ) ||
+		( is_array( $pending ) && ( $pending['expires'] <= time() || ! hash_equals( $pending['connection'], $connection ) ) ) ||
+		( $latest && substr( $latest, -strlen( $body_key ) ) !== $body_key ) ||
+		( 'deleted' === $event ? $public : ( ! $public || ! isset( $item['modified'] ) || $item['modified'] !== get_post_modified_time( 'c', true, $post ) ) ) ) {
+		brandagent_log( 'BrandAgent Content Webhook: expired or superseded delivery skipped', array( 'event' => $event ) );
+		brandagent_clear_content_webhook_retry( $body_key, $pending );
 		return;
 	}
 
 	$secret = brandagent_get_hmac_secret();
 	if ( ! $secret ) {
-		delete_transient( $body_key );
+		brandagent_clear_content_webhook_retry( $body_key, $pending );
 		return;
 	}
 
 	$backend = BrandAgent_Config::get_backend_base_url();
 	if ( empty( $backend ) ) {
-		delete_transient( $body_key );
+		brandagent_clear_content_webhook_retry( $body_key, $pending );
 		return;
 	}
 
@@ -288,6 +399,7 @@ function brandagent_retry_content_webhook( $event, $body_key, $attempt = 1 ) {
 
 	$should_retry  = false;
 	$error_message = '';
+	$code = 0;
 
 	if ( is_wp_error( $response ) ) {
 		$should_retry  = true;
@@ -304,14 +416,15 @@ function brandagent_retry_content_webhook( $event, $body_key, $attempt = 1 ) {
 	}
 
 	if ( ! $should_retry ) {
-		delete_transient( $body_key );
-		brandagent_log( 'BrandAgent Content Webhook: retry succeeded', array( 'event' => $event, 'attempt' => (int) $attempt ) );
+		brandagent_clear_content_webhook_retry( $body_key, $pending );
+		brandagent_log( $code >= 200 && $code < 300 ? 'BrandAgent Content Webhook: delivery succeeded' : 'BrandAgent Content Webhook: terminal HTTP failure',
+			array( 'event' => $event, 'attempt' => (int) $attempt, 'status' => $code ) );
 		return;
 	}
 
 	$max_attempts = 5;
 	if ( (int) $attempt >= $max_attempts ) {
-		delete_transient( $body_key );
+		brandagent_clear_content_webhook_retry( $body_key, $pending );
 		brandagent_log(
 			'BrandAgent Content Webhook: retry attempts exhausted; giving up',
 			array( 'event' => $event, 'attempt' => (int) $attempt, 'error' => $error_message )
@@ -334,12 +447,12 @@ function brandagent_retry_content_webhook( $event, $body_key, $attempt = 1 ) {
 		)
 	);
 
-	// The next attempt parks its own attempt-scoped snapshot (keyed by attempt), so drop this attempt's
-	// copy now rather than stranding one full-post-body transient per attempt for a day.
-	delete_transient( $body_key );
-	brandagent_schedule_content_webhook_retry( $event, $body, $next_attempt, $delay_seconds );
+	// Persist/schedule the successor before removing any legacy transient snapshot.
+	if ( brandagent_schedule_content_webhook_retry( $event, $body, $next_attempt, $delay_seconds, null, $pending ) && get_option( $body_key ) === false ) {
+		delete_transient( $body_key );
+	}
 }
-add_action( 'brandagent_retry_content_webhook', 'brandagent_retry_content_webhook', 10, 3 );
+add_action( 'brandagent_retry_content_webhook', 'brandagent_retry_content_webhook', 10, 4 );
 
 /**
  * Emit a create/update webhook carrying the full content item.
@@ -348,8 +461,8 @@ add_action( 'brandagent_retry_content_webhook', 'brandagent_retry_content_webhoo
  * @param WP_Post $post  The post/page.
  * @return void
  */
-function brandagent_send_content_upsert_webhook( $event, $post ) {
-	brandagent_dispatch_content_webhook( $event, wp_json_encode( brandagent_build_content_item( $post ) ) );
+function brandagent_send_content_upsert_webhook( $event, $post, $revision_time = null ) {
+	brandagent_dispatch_content_webhook( $event, wp_json_encode( brandagent_build_content_item( $post ) ), $revision_time );
 }
 
 /**
@@ -359,11 +472,11 @@ function brandagent_send_content_upsert_webhook( $event, $post ) {
  * @param string $post_type The post type.
  * @return void
  */
-function brandagent_send_content_delete_webhook( $post_id, $post_type ) {
+function brandagent_send_content_delete_webhook( $post_id, $post_type, $revision_time = null ) {
 	brandagent_dispatch_content_webhook( 'deleted', wp_json_encode( array(
 		'id'   => (int) $post_id,
 		'type' => $post_type,
-	) ) );
+	) ), $revision_time );
 }
 
 /**
@@ -398,13 +511,13 @@ function brandagent_queue_content_event( $post_id, $event, $post_type = '' ) {
 		add_action( 'shutdown', function () use ( &$queued ) {
 			foreach ( $queued as $id => $pending ) {
 				if ( 'deleted' === $pending['event'] ) {
-					brandagent_send_content_delete_webhook( $id, $pending['type'] );
+					brandagent_send_content_delete_webhook( $id, $pending['type'], $pending['revision_time'] );
 					continue;
 				}
 
 				$post = get_post( $id );
 				if ( $post instanceof WP_Post ) {
-					brandagent_send_content_upsert_webhook( $pending['event'], $post );
+					brandagent_send_content_upsert_webhook( $pending['event'], $post, $pending['revision_time'] );
 				}
 			}
 		} );
@@ -413,6 +526,7 @@ function brandagent_queue_content_event( $post_id, $event, $post_type = '' ) {
 	$queued[ (int) $post_id ] = array(
 		'event' => $event,
 		'type'  => $post_type,
+		'revision_time' => microtime( true ),
 	);
 }
 

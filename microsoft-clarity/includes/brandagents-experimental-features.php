@@ -28,23 +28,116 @@ defined( 'ABSPATH' ) || exit;
  */
 const BRANDAGENT_UCP_QUERY_VAR = 'brandagent_ucp';
 
-/** Response cache lifetime. The UCP spec requires a public, cacheable manifest. */
-const BRANDAGENT_UCP_CACHE_MAX_AGE = 300;
-
 /** Upstream request timeout, in seconds. */
 const BRANDAGENT_UCP_TIMEOUT = 10;
 
 /** Admin-configurable UCP-only backend override used for development testing. */
 const BRANDAGENT_UCP_BACKEND_BASE_URL_OPTION = 'brandagent_ucp_backend_base_url';
 
-/** Administrator opt-in for publishing the UCP discovery endpoint. */
-const BRANDAGENT_UCP_ENABLED_OPTION = 'brandagent_ucp_enabled';
-
 /** Administrator opt-in for sending the UCP flight to the selected backend. */
 const BRANDAGENT_UCP_DEVELOPMENT_FLIGHT_OPTION = 'brandagent_ucp_development_flight';
 
 /** Brand Agents flight that exposes the UCP and MCP endpoints. */
 const BRANDAGENT_UCP_DEVELOPMENT_FLIGHT = 'EnableUCPMCPEndpoints';
+
+/** Whether the UCP settings bridge can operate for this connection. */
+function brandagent_ucp_settings_is_eligible() {
+	return class_exists( 'woocommerce' )
+		&& brandagent_is_woocommerce_store()
+		&& 1 === (int) get_option( 'BAOauthSuccess' );
+}
+
+/** UCP settings bridge for the authenticated WooCommerce administrator. */
+function brandagent_ucp_settings_ajax() {
+	nocache_headers();
+
+	$nonce = isset( $_POST['nonce'] ) && is_string( $_POST['nonce'] ) ? wp_unslash( $_POST['nonce'] ) : '';
+	if ( ! wp_verify_nonce( $nonce, 'wp_ajax_brandagent_ucp_settings' ) ) {
+		wp_send_json_error( array( 'code' => 'invalid_nonce', 'message' => __( 'Refresh this page and try again.', 'microsoft-clarity' ) ), 403 );
+	}
+	if ( ! current_user_can( 'manage_options' ) ) {
+		wp_send_json_error( array( 'code' => 'permission_denied', 'message' => __( 'WordPress administrator access is required.', 'microsoft-clarity' ) ), 403 );
+	}
+	if ( ! brandagent_ucp_settings_is_eligible() ) {
+		wp_send_json_error( array( 'code' => 'store_not_connected', 'message' => __( 'Connect a WooCommerce Brand Agent before changing this setting.', 'microsoft-clarity' ) ), 409 );
+	}
+
+	$allowed_fields = array( 'action', 'nonce', 'ucpOperation', 'projectId', 'enabled' );
+	$operation      = isset( $_POST['ucpOperation'] ) ? wp_unslash( $_POST['ucpOperation'] ) : null;
+	$project_id     = isset( $_POST['projectId'] ) ? wp_unslash( $_POST['projectId'] ) : null;
+	if ( 'POST' !== $_SERVER['REQUEST_METHOD']
+		|| array_diff( array_keys( $_POST ), $allowed_fields )
+		|| ! in_array( $operation, array( 'get', 'set' ), true )
+		|| ! is_string( $project_id )
+		|| ! preg_match( '/^[a-zA-Z0-9]+$/D', $project_id )
+		|| ( 'get' === $operation && array_key_exists( 'enabled', $_POST ) )
+		|| ( 'set' === $operation && ( ! isset( $_POST['enabled'] ) || ! in_array( $_POST['enabled'], array( 'true', 'false' ), true ) ) )
+	) {
+		wp_send_json_error( array( 'code' => 'invalid_request', 'message' => __( 'Invalid UCP settings request.', 'microsoft-clarity' ) ), 400 );
+	}
+	if ( (string) get_option( 'clarity_project_id', '' ) !== $project_id ) {
+		wp_send_json_error( array( 'code' => 'project_mismatch', 'message' => __( 'Refresh the connected Clarity project before changing this setting.', 'microsoft-clarity' ) ), 409 );
+	}
+
+	$result = brandagent_ucp_settings_request( $operation, $project_id, 'set' === $operation && 'true' === $_POST['enabled'] );
+	if ( is_wp_error( $result ) ) {
+		wp_send_json_error(
+			array( 'code' => $result->get_error_code(), 'message' => __( 'The UCP setting could not be confirmed. Reload its saved state.', 'microsoft-clarity' ) ),
+			502
+		);
+	}
+
+	wp_send_json_success(
+		array(
+			'projectId' => $project_id,
+			'enabled'   => $result['enabled'],
+		)
+	);
+}
+add_action( 'wp_ajax_brandagent_ucp_settings', 'brandagent_ucp_settings_ajax' );
+
+/** Relay settings through Clarity using this store's credential, never a browser-supplied destination or secret. */
+function brandagent_ucp_settings_request( $operation, $project_id, $enabled = false ) {
+	$store_url  = brandagent_get_connected_store_url();
+	$secret_key = brandagent_get_hmac_secret();
+	if ( ! $secret_key ) {
+		return new WP_Error( 'store_not_connected', 'Merchant credential unavailable.' );
+	}
+
+	$client_id = brandagent_normalize_store_url( $store_url );
+	$timestamp = (string) time();
+	$args      = array(
+		'method'              => 'set' === $operation ? 'PUT' : 'GET',
+		'timeout'             => 12,
+		'redirection'         => 0,
+		'limit_response_size' => 4096,
+		'headers'             => array(
+			'Accept'                 => 'application/json',
+			'Content-Type'           => 'application/json',
+			'X-Clarity-Project-Id'    => $project_id,
+			'X-WooCommerce-Client-Id' => $client_id,
+			'X-WooCommerce-Store-Url' => $store_url,
+			'X-WooCommerce-Timestamp' => $timestamp,
+			'X-WooCommerce-Signature' => brandagent_generate_hmac_signature( $client_id, $timestamp, $secret_key ),
+		),
+	);
+	if ( 'set' === $operation ) {
+		$args['body'] = wp_json_encode( array( 'feature' => 'ucpProfilePublication', 'enabled' => $enabled ) );
+	}
+	$path     = '/brandagent/feature-settings' . ( 'set' === $operation ? '' : '?feature=ucpProfilePublication' );
+	$response = wp_remote_request( BrandAgent_Config::get_clarity_server_url() . $path, $args );
+	if ( is_wp_error( $response ) || 200 !== (int) wp_remote_retrieve_response_code( $response ) ) {
+		return new WP_Error( 'upstream_failed', 'Clarity could not confirm the UCP setting.' );
+	}
+	$data = json_decode( wp_remote_retrieve_body( $response ), true );
+	if ( ! is_array( $data ) || 2 !== count( $data ) || ! isset( $data['feature'] ) || 'ucpProfilePublication' !== $data['feature']
+		|| ! isset( $data['enabled'] ) || ! is_bool( $data['enabled'] )
+		|| ( 'set' === $operation && $enabled !== $data['enabled'] )
+	) {
+		return new WP_Error( 'invalid_response', 'Clarity returned an unconfirmed UCP setting.' );
+	}
+	return $data;
+}
 
 /**
  * Parse a URL while retaining compatibility with the plugin's WordPress 4.0 minimum.
@@ -65,7 +158,7 @@ function brandagent_ucp_parse_url( $url, $component = -1 ) {
 }
 
 /**
- * Normalize the submitted endpoint opt-in to a stored integer.
+ * Normalize the submitted development-flight opt-in to a stored integer.
  *
  * @param mixed $value Submitted setting value.
  * @return int 1 when enabled; otherwise 0.
@@ -115,12 +208,6 @@ function brandagent_ucp_sanitize_backend_base_url( $value ) {
 /** Register the experimental UCP settings with the WordPress Settings API. */
 function brandagent_ucp_register_experimental_settings() {
 	register_setting(
-		'brandagent_ucp_endpoint_toggle',
-		BRANDAGENT_UCP_ENABLED_OPTION,
-		'brandagent_ucp_sanitize_enabled'
-	);
-
-	register_setting(
 		'brandagent_ucp_feature_settings',
 		BRANDAGENT_UCP_BACKEND_BASE_URL_OPTION,
 		'brandagent_ucp_sanitize_backend_base_url'
@@ -155,7 +242,6 @@ function brandagent_render_experimental_features_page() {
 		return;
 	}
 
-	$enabled            = 1 === (int) get_option( BRANDAGENT_UCP_ENABLED_OPTION, 0 );
 	$override           = (string) get_option( BRANDAGENT_UCP_BACKEND_BASE_URL_OPTION, '' );
 	$development_flight = 1 === (int) get_option( BRANDAGENT_UCP_DEVELOPMENT_FLIGHT_OPTION, 0 );
 	?>
@@ -169,14 +255,6 @@ function brandagent_render_experimental_features_page() {
 			.brandagent-feature-header { align-items: flex-start; display: flex; gap: 24px; justify-content: space-between; }
 			.brandagent-feature-header h2 { margin: 0 0 8px; }
 			.brandagent-feature-header p { margin: 0; max-width: 620px; }
-			.brandagent-toggle-form { flex: 0 0 auto; margin: 0; }
-			.brandagent-toggle { display: inline-block; height: 24px; position: relative; width: 44px; }
-			.brandagent-toggle input { height: 1px; opacity: 0; position: absolute; width: 1px; }
-			.brandagent-toggle-control { background: #8c8f94; border-radius: 12px; bottom: 0; cursor: pointer; left: 0; position: absolute; right: 0; top: 0; transition: background-color 0.15s ease; }
-			.brandagent-toggle-control::before { background: #fff; border-radius: 50%; content: ""; height: 18px; left: 3px; position: absolute; top: 3px; transition: transform 0.15s ease; width: 18px; }
-			.brandagent-toggle input:checked + .brandagent-toggle-control { background: #2271b1; }
-			.brandagent-toggle input:checked + .brandagent-toggle-control::before { transform: translateX(20px); }
-			.brandagent-toggle input:focus + .brandagent-toggle-control { box-shadow: 0 0 0 1px #fff, 0 0 0 3px #2271b1; }
 			.brandagent-feature-settings { margin-top: 28px; }
 			.brandagent-feature-settings summary { cursor: pointer; font-size: 1.3em; font-weight: 600; line-height: 1.4; }
 			.brandagent-feature-settings summary:focus { outline: 2px solid #2271b1; outline-offset: 2px; }
@@ -194,23 +272,8 @@ function brandagent_render_experimental_features_page() {
 					<h2>UCP endpoint</h2>
 					<p>Publish <code>/.well-known/ucp</code> so compatible agents can discover this store's Brand Agents commerce capabilities. This requires a WooCommerce Brand Agents connection. Production normally requires the Brand Agents <code>global.EnableUCPMCPEndpoints</code> feature flag; test requests can use the feature flight configured below.</p>
 				</div>
-				<form method="post" action="options.php" class="brandagent-toggle-form">
-					<?php settings_fields( 'brandagent_ucp_endpoint_toggle' ); ?>
-					<input type="hidden" name="<?php echo esc_attr( BRANDAGENT_UCP_ENABLED_OPTION ); ?>" value="0" />
-					<label class="brandagent-toggle" for="brandagent-ucp-enabled">
-						<input
-							type="checkbox"
-							id="brandagent-ucp-enabled"
-							name="<?php echo esc_attr( BRANDAGENT_UCP_ENABLED_OPTION ); ?>"
-							value="1"
-							onchange="this.form.submit();"
-							<?php checked( $enabled ); ?>
-						/>
-						<span class="brandagent-toggle-control" aria-hidden="true"></span>
-						<span class="screen-reader-text">Enable UCP endpoint</span>
-					</label>
-				</form>
 			</div>
+			<p>Manage UCP in Clarity's Brand Agent configuration. The saved Brand Agents capability controls discovery; there is no separate WordPress opt-in.</p>
 
 			<details class="brandagent-feature-settings">
 				<summary><span class="dashicons dashicons-admin-generic" aria-hidden="true"></span>Feature Settings</summary>
@@ -313,11 +376,11 @@ function brandagent_ucp_is_request() {
 }
 
 /**
- * Whether this store should advertise a UCP manifest at all.
+ * Whether the local connection can proxy UCP discovery.
  *
- * Gated first on the administrator's explicit experimental-feature opt-in, then
- * on the same authoritative onboarding signal the frontend script injection
- * uses. BAOauthSuccess is written only once Brand Agent onboarding completes, so
+ * Local connection eligibility only; the upstream profile enforces the canonical
+ * features.ucpProfilePublication.enabled setting on every request.
+ * BAOauthSuccess is written only once Brand Agent onboarding completes, so
  * a store that merely has the plugin installed — or that chose "Clarity only" —
  * never advertises an agent endpoint it does not have. A WooCommerce-issued
  * Brand Agents connection is required because UCP describes commerce capabilities.
@@ -325,10 +388,6 @@ function brandagent_ucp_is_request() {
  * @return bool
  */
 function brandagent_ucp_is_enabled() {
-	if ( 1 !== (int) get_option( BRANDAGENT_UCP_ENABLED_OPTION, 0 ) ) {
-		return false;
-	}
-
 	if ( ! brandagent_is_woocommerce_store() ) {
 		return false;
 	}
@@ -448,17 +507,12 @@ function brandagent_ucp_maybe_serve() {
 		$content_type = 'application/json; charset=utf-8';
 	}
 
-	// nocache_headers() is WordPress's default for non-cacheable routes and is
-	// already applied to this request; the UCP spec requires a publicly cacheable
-	// manifest, so those headers are removed deliberately rather than merged.
+	// Do not let a cached enabled manifest outlive a disable in the canonical backend setting.
 	nocache_headers();
-	header_remove( 'Cache-Control' );
-	header_remove( 'Pragma' );
-	header_remove( 'Expires' );
 
 	status_header( 200 );
 	header( 'Content-Type: ' . $content_type );
-	header( 'Cache-Control: public, max-age=' . BRANDAGENT_UCP_CACHE_MAX_AGE );
+	header( 'Cache-Control: no-store' );
 
 	echo $body; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- verbatim JSON manifest from the Brand Agent backend.
 	exit;

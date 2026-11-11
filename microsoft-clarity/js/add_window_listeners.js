@@ -4,6 +4,7 @@ const MessageOperation = {
   AGENT_ENABLED_CHANGE: 4,
   WORDPRESS_CONNECT: 8,
   WORDPRESS_CONNECTOR_REQUEST: 16,
+  WOOCOMMERCE_UCP_SETTINGS_REQUEST: 32,
 };
 
 const CONNECTOR_OPERATIONS = {
@@ -332,38 +333,32 @@ const agentsActionCallback = (event) => {
 
 const redirectActionCallback = (event) => {
   const siteOrigin = window.location.origin;
-  
+
   // SECURITY: Only accept messages from Clarity dashboard or our own site
   if (event.origin !== TRUSTED_CLARITY_ORIGIN && event.origin !== siteOrigin) {
     return;
   }
-  
+
   // Check if the message has the correct structure
   const postedMessage = event?.data;
-  if (!postedMessage || postedMessage.operation !== MessageOperation.REDIRECT || !postedMessage.redirectURL) {
+  if (!postedMessage || postedMessage.operation !== MessageOperation.REDIRECT || typeof postedMessage.redirectURL !== "string") {
     return;
   }
-  
-  const redirectURL = postedMessage.redirectURL;
-  
-  // SECURITY: Validate the redirect URL is a WordPress admin URL on our domain
-  if (redirectURL.indexOf(siteOrigin + "/wp-admin/") !== 0) {
+
+  try {
+    // WordPress supplies ajaxurl beneath the installation's admin directory, including subdirectories.
+    const permalinkUrl = new URL("options-permalink.php", new URL(ajaxurl, siteOrigin));
+    const redirectUrl = new URL(postedMessage.redirectURL);
+
+    // SECURITY: Only open this installation's permalink settings, without credentials or extra URL parameters.
+    if (permalinkUrl.origin !== siteOrigin || redirectUrl.username || redirectUrl.password || redirectUrl.href !== permalinkUrl.href) {
+      return;
+    }
+
+    window.open(permalinkUrl.href, "_blank", "noopener,noreferrer");
+  } catch {
     return;
   }
-  
-  // SECURITY: Only allow specific WordPress admin pages
-  const allowedPages = [
-    "/wp-admin/options-permalink.php",
-  ];
-  
-  const pageAllowed = allowedPages.some(page => redirectURL.indexOf(page) !== -1);
-  
-  if (!pageAllowed) {
-    return;
-  }
-  
-  // Open in a new tab (bypasses iframe sandbox restrictions)
-  window.open(redirectURL, "_blank");
 };
 
 window.addEventListener("message", redirectActionCallback, false);
@@ -588,3 +583,74 @@ const brandAgentConnectorCallback = (event) => {
 };
 
 window.addEventListener("message", brandAgentConnectorCallback, false);
+
+let ucpSettingsInFlight = false;
+
+const brandAgentUcpSettingsCallback = (event) => {
+  const request = event.data;
+  if (!request || typeof request !== "object" || Array.isArray(request) || request.operation !== MessageOperation.WOOCOMMERCE_UCP_SETTINGS_REQUEST) return;
+  const iframe = document.getElementById("clarity-embed-iframe");
+  if (event.origin !== TRUSTED_CLARITY_ORIGIN || !iframe || !event.source || event.source !== iframe.contentWindow) return;
+
+  const respond = (success, data, code, outcomeUnknown = false) => {
+    event.source.postMessage(
+      {
+        type: "WOOCOMMERCE_UCP_SETTINGS_RESPONSE",
+        requestId: request.requestId,
+        success,
+        data,
+        error: success ? null : { code, message: "The UCP settings request could not be completed.", outcomeUnknown },
+      },
+      TRUSTED_CLARITY_ORIGIN,
+    );
+  };
+  const rejectResponse = (json, fallbackCode) => {
+    const code = typeof json?.data?.code === "string" ? json.data.code : fallbackCode;
+    const rejected = json?.success === false &&
+      ["invalid_nonce", "permission_denied", "store_not_connected", "invalid_request", "project_mismatch"].includes(code);
+    respond(false, null, code, !rejected);
+  };
+  const fields = ["operation", "requestId", "ucpOperation", "projectId", "enabled"];
+  if (
+    typeof request.requestId !== "string" || !/^[a-zA-Z0-9-]{1,100}$/.test(request.requestId) ||
+    typeof request.projectId !== "string" || !/^[a-zA-Z0-9]+$/.test(request.projectId) ||
+    !["get", "set"].includes(request.ucpOperation) ||
+    Object.keys(request).some((key) => !fields.includes(key)) ||
+    (request.ucpOperation === "set" ? typeof request.enabled !== "boolean" : "enabled" in request)
+  ) {
+    respond(false, null, "invalid_request");
+    return;
+  }
+  const nonce = window.clarityBrandAgentConfig?.ucpNonce;
+  if (!nonce || ucpSettingsInFlight) {
+    respond(false, null, nonce ? "request_in_progress" : "permission_denied");
+    return;
+  }
+  const data = {
+    action: "brandagent_ucp_settings",
+    nonce,
+    ucpOperation: request.ucpOperation,
+    projectId: request.projectId,
+  };
+  if (request.ucpOperation === "set") data.enabled = request.enabled ? "true" : "false";
+  ucpSettingsInFlight = true;
+  jQuery.ajax({ method: "POST", url: ajaxurl, data, dataType: "json", timeout: 20000 })
+    .done((json) => {
+      ucpSettingsInFlight = false;
+      if (
+        json?.success === true && json.data?.projectId === request.projectId &&
+        typeof json.data.enabled === "boolean" &&
+        (request.ucpOperation === "get" || json.data.enabled === request.enabled)
+      ) {
+        respond(true, { projectId: json.data.projectId, enabled: json.data.enabled });
+      } else {
+        rejectResponse(json, "invalid_response");
+      }
+    })
+    .fail((xhr) => {
+      ucpSettingsInFlight = false;
+      rejectResponse(xhr?.responseJSON, "request_failed");
+    });
+};
+
+window.addEventListener("message", brandAgentUcpSettingsCallback, false);

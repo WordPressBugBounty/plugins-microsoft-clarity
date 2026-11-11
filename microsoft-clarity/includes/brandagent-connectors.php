@@ -46,8 +46,6 @@ function brandagent_connectors_supported_provider_ids() {
  */
 function brandagent_connectors_has_wordpress_connection() {
 	return function_exists( 'brandagent_wordpress_has_connection' )
-		&& function_exists( 'brandagent_get_hmac_platform' )
-		&& 'wordpress' === brandagent_get_hmac_platform()
 		&& brandagent_wordpress_has_connection();
 }
 
@@ -74,8 +72,21 @@ function brandagent_connectors_ajax() {
 	}
 
 	if ( ! brandagent_connectors_has_wordpress_connection() ) {
+		$code    = 'wordpress_connection_incomplete';
+		$message = 'The WordPress Brand Agent connection has not completed on this site. Complete the Brand Agent connection in the Clarity plugin, then retry the integration.';
+		if ( ! function_exists( 'brandagent_wordpress_has_connection' ) ) {
+			$code    = 'wordpress_connection_unavailable';
+			$message = 'The WordPress Brand Agent connection component is unavailable. Update or reinstall the Clarity plugin, then reconnect Brand Agent and retry the integration.';
+		} elseif ( get_option( 'BAOauthSuccess' ) == 1 ) {
+			$code    = 'wordpress_hmac_secret_unavailable';
+			$message = 'The WordPress Brand Agent connection is marked complete, but its HMAC credential is missing or could not be read. Reconnect Brand Agent in the Clarity plugin, then retry the integration. If this continues, contact support.';
+		}
+
 		wp_send_json_error(
-			array( 'message' => 'Complete the WordPress Brand Agent connection before connecting an integration.' ),
+			array(
+				'code'    => $code,
+				'message' => $message,
+			),
 			409
 		);
 	}

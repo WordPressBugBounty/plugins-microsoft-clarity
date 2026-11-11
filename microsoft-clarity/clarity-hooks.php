@@ -57,13 +57,23 @@ function clrt_integrate_with_clarity_handler($referrer)
 
 	$result = wp_remote_post($api_url, $args);
 
-	$error_codes = array(400, 403, 429, 500);
-	if (is_wp_error($result) || in_array($result['response']['code'], $error_codes, true)) {
+	if (is_wp_error($result)) {
 		return new WP_Error('request_error', 'An error occurred when sending the request');
-	} else {
-		update_option('clarity_project_id', $result['body']);
-		return true;
 	}
+
+	$response_code = (int) wp_remote_retrieve_response_code($result);
+	$clarity_project_id = wp_remote_retrieve_body($result);
+	// Provisioning an already-created project returns its existing ID with HTTP 409.
+	if (
+		(($response_code < 200 || $response_code >= 300) && 409 !== $response_code) ||
+		! is_string($clarity_project_id) ||
+		1 !== preg_match('/\A[a-zA-Z0-9]+\z/', $clarity_project_id)
+	) {
+		return new WP_Error('request_error', 'An error occurred when sending the request');
+	}
+
+	update_option('clarity_project_id', $clarity_project_id);
+	return true;
 }
 
 /**

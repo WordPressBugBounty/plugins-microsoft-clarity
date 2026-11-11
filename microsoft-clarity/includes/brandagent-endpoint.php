@@ -519,11 +519,14 @@ class BrandAgent_Endpoint {
     private static function handle_config_status() {
         $ba_inject_enabled = get_option( 'BAInjectFrontendScript', 'false' );
         $ba_oauth_success = get_option( 'BAOauthSuccess', '0' );
+        $wc_active = clarity_is_woocommerce_active_for_current_blog();
 
         wp_send_json_success( array(
             'BAInjectFrontendScript' => $ba_inject_enabled,
             'BAOauthSuccess' => $ba_oauth_success,
             'pluginVersion' => get_installed_plugin_version(),
+            'wcActive' => $wc_active,
+            'wcVersion' => $wc_active && defined( 'WC_VERSION' ) ? WC_VERSION : null,
         ) );
     }
 }

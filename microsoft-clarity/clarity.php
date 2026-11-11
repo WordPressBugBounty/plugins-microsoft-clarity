@@ -4,7 +4,7 @@
  * Plugin Name:       Microsoft Clarity
  * Plugin URI:        https://clarity.microsoft.com/
  * Description:       With data and session replay from Clarity, you'll see how people are using your site — where they get stuck and what they love.
- * Version:           0.10.37
+ * Version:           0.10.38
  * Author:            Microsoft
  * Author URI:        https://www.microsoft.com/en-us/
  * License:           MIT
@@ -287,6 +287,7 @@ function clrt_update_clarity_options_handler($action, $network_wide)
 		case 'uninstall':
 			brandagent_log( 'BrandAgent Lifecycle: Plugin uninstall started' );
 			handle_brandagent_uninstall();
+			brandagent_delete_content_webhook_retries();
 
 			delete_option('clarity_wordpress_site_id');
 			delete_option('clarity_project_id');

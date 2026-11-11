@@ -411,6 +411,9 @@ function clarity_section_iframe_callback()
     // set a QP if user is WooCommerce plugin is active
     if ($is_woocommerce) {
         $query_params = $query_params . "&WooCommerce=1";
+        if ($can_manage_options && brandagent_ucp_settings_is_eligible()) {
+            $query_params = $query_params . "&WooCommerceUcpSettingsSupported=1";
+        }
         // Older dashboards ignore this marker; release the matching dashboard contract first.
         $query_params = $query_params . "&WooCommercePathIdentitySupported=1";
     }
@@ -453,7 +456,7 @@ function clarity_section_iframe_callback()
 
 ?>
     <div style="width:100%;height:100vh;padding-right:15px;margin-top:0px;box-sizing:border-box;">
-        <iframe sandbox="allow-modals allow-forms allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-storage-access-by-user-activation" src="<?php echo $iframe_src ?>" width="100%" height="100%" title="Microsoft Clarity" />
+        <iframe id="clarity-embed-iframe" sandbox="allow-modals allow-forms allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-storage-access-by-user-activation" src="<?php echo $iframe_src ?>" width="100%" height="100%" title="Microsoft Clarity" />
     </div>
 <?php
 }
@@ -592,6 +595,9 @@ function add_event_listeners($hook)
             array(
                 'trustedOrigin'  => $embed_origin,
                 'connectorNonce' => wp_create_nonce('wp_ajax_brandagent_connectors'),
+                'ucpNonce'       => current_user_can('manage_options') && brandagent_ucp_settings_is_eligible()
+                    ? wp_create_nonce('wp_ajax_brandagent_ucp_settings')
+                    : '',
             )
         );
     }

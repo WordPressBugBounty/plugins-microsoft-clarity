@@ -53,6 +53,17 @@ add_action('shutdown', 'clarity_collect_event');
  */
 function clarity_construct_collect_event($clarity_project_id)
 {
+    $request_url = home_url('/');
+    $request_uri = isset($_SERVER['REQUEST_URI']) ? $_SERVER['REQUEST_URI'] : '';
+    if (is_string($request_uri) && strpos($request_uri, '/') === 0) {
+        // REQUEST_URI already includes the home path on subdirectory sites.
+        $home_url = function_exists('wp_parse_url') ? wp_parse_url($request_url) : parse_url($request_url);
+        if (isset($home_url['scheme'], $home_url['host'])) {
+            $request_url = $home_url['scheme'] . '://' . $home_url['host']
+                . (isset($home_url['port']) ? ':' . $home_url['port'] : '') . $request_uri;
+        }
+    }
+
     $envelope = array(
         'projectId' => $clarity_project_id,
         'sessionId' => clarity_safe_get_session_token(),
@@ -64,7 +75,7 @@ function clarity_construct_collect_event($clarity_project_id)
         'time'   => time(),
         'ip'     => clarity_get_ip_address(),
         'ua'     => isset($_SERVER['HTTP_USER_AGENT']) ? sanitize_text_field($_SERVER['HTTP_USER_AGENT']) : 'Unknown',
-        'url'    => home_url($_SERVER['REQUEST_URI']),
+        'url'    => $request_url,
         'method' => isset($_SERVER['REQUEST_METHOD']) ? $_SERVER['REQUEST_METHOD'] : 'Unknown',
         'response_content_type' => clarity_get_response_content_type(),
     );
