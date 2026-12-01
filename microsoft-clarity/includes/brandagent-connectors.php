@@ -19,6 +19,7 @@ define( 'BRANDAGENT_CONNECTOR_HUBSPOT_PROVIDER_ID', 'hubspot' );
 define( 'BRANDAGENT_CONNECTOR_CALENDLY_PROVIDER_ID', 'calendly' );
 define( 'BRANDAGENT_CONNECTOR_JOBBER_PROVIDER_ID', 'jobber' );
 define( 'BRANDAGENT_CONNECTOR_HOUSECALL_PRO_PROVIDER_ID', 'housecallpro' );
+define( 'BRANDAGENT_CONNECTOR_SALESFORCE_PROVIDER_ID', 'salesforce' );
 define( 'BRANDAGENT_CONNECTOR_MAXIMUM_API_KEY_BYTES', 4096 );
 define( 'BRANDAGENT_CONNECTOR_MAXIMUM_DURATION_MINUTES', 24 * 60 );
 define( 'BRANDAGENT_CONNECTOR_DEFAULT_DURATION_MINUTES', 60 );
@@ -38,6 +39,7 @@ function brandagent_connectors_supported_provider_ids() {
 		BRANDAGENT_CONNECTOR_CALENDLY_PROVIDER_ID,
 		BRANDAGENT_CONNECTOR_JOBBER_PROVIDER_ID,
 		BRANDAGENT_CONNECTOR_HOUSECALL_PRO_PROVIDER_ID,
+		BRANDAGENT_CONNECTOR_SALESFORCE_PROVIDER_ID,
 	);
 }
 
@@ -1661,6 +1663,30 @@ function brandagent_connectors_project_connector_for_ui( $connector ) {
 			'brandagent_connectors_project_capability_for_ui',
 			$connector['capabilities']
 		);
+	}
+
+	if (
+		is_array( $connector )
+		&& isset( $connector['providerId'] )
+		&& is_string( $connector['providerId'] )
+		&& BRANDAGENT_CONNECTOR_SALESFORCE_PROVIDER_ID === strtolower( $connector['providerId'] )
+		&& isset( $connector['providerDetails']['setupIssueCodes'] )
+		&& is_array( $connector['providerDetails']['setupIssueCodes'] )
+	) {
+		$allowed_setup_issue_codes = array(
+			'api_access_unavailable',
+			'lead_access_unavailable',
+			'lead_required_fields_unsupported',
+			'task_access_unavailable',
+			'task_required_fields_unsupported',
+		);
+		$setup_issue_codes = array();
+		foreach ( $connector['providerDetails']['setupIssueCodes'] as $setup_issue_code ) {
+			if ( in_array( $setup_issue_code, $allowed_setup_issue_codes, true ) ) {
+				$setup_issue_codes[] = $setup_issue_code;
+			}
+		}
+		$projected['providerDetails'] = array( 'setupIssueCodes' => $setup_issue_codes );
 	}
 
 	if (
