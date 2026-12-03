@@ -471,35 +471,64 @@ class BrandAgent_Endpoint {
             $req = array();
         }
 
-        // Restrict to an explicit allowlist so a caller cannot pull private or PII-bearing
-        // custom post types through WP_Query. Sites can widen it via the filter.
-        $allowed_types   = apply_filters( 'brandagent_content_fetch_allowed_post_types', array( 'post', 'page' ) );
-        $requested_types = ( isset( $req['types'] ) && is_array( $req['types'] ) )
-            ? array_values( array_map( 'sanitize_key', $req['types'] ) )
-            : array();
-        $types = array_values( array_intersect( $requested_types, $allowed_types ) );
-        if ( empty( $types ) ) {
-            $types = $allowed_types;
+        // Contain incidental filter output without changing the HTML returned as content_text.
+        // Discard in chunks so a large CSS prefix is not retained until the whole batch completes.
+        $output_buffer_level = ob_get_level();
+        $output_buffer_closed = false;
+        if ( ! ob_start( static function ( $output, $phase ) use ( &$output_buffer_closed ) {
+            if ( $phase & PHP_OUTPUT_HANDLER_FINAL ) {
+                $output_buffer_closed = true;
+            }
+            return '';
+        }, 8192 ) ) {
+            throw new RuntimeException( 'Unable to isolate WordPress content export output.' );
         }
-        $page     = isset( $req['page'] ) ? max( 1, intval( $req['page'] ) ) : 1;
-        $per_page = isset( $req['per_page'] ) ? min( 100, max( 1, intval( $req['per_page'] ) ) ) : 50;
+        try {
+            // Restrict to an explicit allowlist so a caller cannot pull private or PII-bearing
+            // custom post types through WP_Query. Sites can widen it via the filter.
+            $allowed_types   = apply_filters( 'brandagent_content_fetch_allowed_post_types', array( 'post', 'page' ) );
+            $requested_types = ( isset( $req['types'] ) && is_array( $req['types'] ) )
+                ? array_values( array_map( 'sanitize_key', $req['types'] ) )
+                : array();
+            $types = array_values( array_intersect( $requested_types, $allowed_types ) );
+            if ( empty( $types ) ) {
+                $types = $allowed_types;
+            }
+            $page     = isset( $req['page'] ) ? max( 1, intval( $req['page'] ) ) : 1;
+            $per_page = isset( $req['per_page'] ) ? min( 100, max( 1, intval( $req['per_page'] ) ) ) : 50;
 
-        $query = new WP_Query( array(
-            'post_type'           => $types,
-            'post_status'         => 'publish',
-            'posts_per_page'      => $per_page,
-            'paged'               => $page,
-            'orderby'             => 'ID',
-            'order'               => 'ASC',
-            'ignore_sticky_posts' => true,
-            'has_password'        => false,
-        ) );
+            if ( $output_buffer_closed ) {
+                throw new RuntimeException( 'WordPress content export output isolation was interrupted.' );
+            }
+            $query = new WP_Query( array(
+                'post_type'           => $types,
+                'post_status'         => 'publish',
+                'posts_per_page'      => $per_page,
+                'paged'               => $page,
+                'orderby'             => 'ID',
+                'order'               => 'ASC',
+                'ignore_sticky_posts' => true,
+                'has_password'        => false,
+            ) );
 
-        $items = array();
-        foreach ( $query->posts as $post ) {
-            // Shared builder (includes/brandagent-content-webhooks.php) — the single source of truth for
-            // the content item shape, so the bulk fetch here and the incremental webhooks stay identical.
-            $items[] = brandagent_build_content_item( $post );
+            $items = array();
+            foreach ( $query->posts as $post ) {
+                if ( $output_buffer_closed ) {
+                    throw new RuntimeException( 'WordPress content export output isolation was interrupted.' );
+                }
+                // Shared builder (includes/brandagent-content-webhooks.php) — the single source of truth for
+                // the content item shape, so the bulk fetch here and the incremental webhooks stay identical.
+                $items[] = brandagent_build_content_item( $post );
+            }
+            if ( $output_buffer_closed ) {
+                throw new RuntimeException( 'WordPress content export output isolation was interrupted.' );
+            }
+        } finally {
+            while ( ob_get_level() > $output_buffer_level ) {
+                if ( ! ob_end_clean() ) {
+                    throw new RuntimeException( 'Unable to restore WordPress content export output buffers.' );
+                }
+            }
         }
 
         wp_send_json_success( array(
