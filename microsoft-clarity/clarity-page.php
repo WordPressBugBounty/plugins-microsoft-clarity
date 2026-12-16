@@ -413,6 +413,9 @@ function clarity_section_iframe_callback()
         $query_params = $query_params . "&WooCommerce=1";
         if ($can_manage_options && brandagent_ucp_settings_is_eligible()) {
             $query_params = $query_params . "&WooCommerceUcpSettingsSupported=1";
+            if (brandagent_ai_connection_link_is_eligible()) {
+                $query_params = $query_params . "&WooCommerceAiConnectionLinkSupported=1";
+            }
         }
         // Older dashboards ignore this marker; release the matching dashboard contract first.
         $query_params = $query_params . "&WooCommercePathIdentitySupported=1";
@@ -598,6 +601,10 @@ function add_event_listeners($hook)
                 'ucpNonce'       => current_user_can('manage_options') && brandagent_ucp_settings_is_eligible()
                     ? wp_create_nonce('wp_ajax_brandagent_ucp_settings')
                     : '',
+                'aiConnectionLinkNonce' => current_user_can('manage_options') && brandagent_ai_connection_link_is_eligible()
+                    ? wp_create_nonce('wp_ajax_brandagent_ai_connection_link')
+                    : '',
+                'projectId' => (string) get_option('clarity_project_id', ''),
             )
         );
     }

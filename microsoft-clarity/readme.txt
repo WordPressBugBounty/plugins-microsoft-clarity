@@ -3,7 +3,7 @@ Contributors: sammartin,zoe7633,q3ahmed
 Tags: Microsoft, Clarity, behavioral analytics
 Requires at least: 4.0
 Tested up to: 7.0
-Stable tag: 0.10.40
+Stable tag: 0.10.41
 License: MIT
 License URI: https://docs.opensource.microsoft.com/content/releasing/license.html
 
@@ -37,6 +37,62 @@ The **metrics dashboard** offers a visual overview of your site's performance, p
 
 Review our [Privacy Policy](https://www.microsoft.com/en-gb/privacy/privacystatement) and [Legal Terms](https://clarity.microsoft.com/terms) for more details.
 
+
+== Embedded Brand Agent transport ==
+
+The plugin exposes a read-only published UCP MCP-link bridge to connected WooCommerce
+administrators. This transport requires matching Clarity dashboard and BFF deployments;
+its presence does not confirm that the embedded UI or server route is deployed.
+Existing UCP publication settings (operation 32, with the optional feature default)
+and standalone/embedded Poppy behavior are unchanged. No MCP runtime preference is saved.
+
+The iframe URL advertises WooCommerceAiConnectionLinkSupported=1 only when WooCommerce
+is active, its stored credential platform is woocommerce, BAOauthSuccess=1, and a
+connected store URL and merchant secret are available, for manage_options users.
+WooCommerceUcpSettingsSupported=1 alone does not imply link support. Reload after
+connecting to negotiate newly available capabilities.
+
+The exact postMessage request is:
+{operation:64, requestId:string, projectId:string, aiConnectionOperation:"get", feature:"ucpProfilePublication"}
+Operation 64 is WOOCOMMERCE_AI_CONNECTION_LINK_REQUEST. requestId contains 1-100 ASCII
+letters, digits or hyphens; projectId contains nonempty ASCII letters/digits and must
+match the persisted project. No extra fields, alternate features, URLs, advertisers,
+enabled values, bodies, signatures or nonces are accepted from the iframe.
+Only clarity-embed-iframe.contentWindow at the PHP-derived trusted Clarity origin can
+request or receive a response; nested frames must relay through that outer window.
+
+Response: {type:"WOOCOMMERCE_AI_CONNECTION_LINK_RESPONSE", operation:64, requestId,
+projectId, aiConnectionOperation, feature, success:boolean, data, error}.
+Success data is exactly {endpoint:string}, with error:null. Failure has data:null and
+error:{code:string, status:number|null, message:string}. Request bindings are echoed.
+The HTTPS endpoint must be printable ASCII, is bounded to 2048 bytes, and rejects
+credentials, fragments, query strings, whitespace/control characters and backslashes.
+Upstream bodies and secrets are not relayed. The server additionally guarantees its
+configured public origin and exact canonical advertiser /mcp path identity.
+
+WordPress uses logged-in AJAX action brandagent_ai_connection_link, POST form fields
+action/nonce/aiConnectionOperation/projectId/requestId/feature, and no query fields.
+The separate wp_ajax_brandagent_ai_connection_link nonce stays in the parent page.
+WordPress calls only GET /brandagent/ai-connection-link?feature=ucpProfilePublication
+on BrandAgent_Config::get_clarity_server_url(), without a body, redirects or discovery
+URL/flight overrides. Exactly five headers are sent: X-WooCommerce-Client-Id,
+X-WooCommerce-Store-Url, X-WooCommerce-Timestamp, X-WooCommerce-Signature and
+X-Clarity-Project-Id. The stored credential signs UTF-8 clientId+timestamp using
+Base64 HMAC-SHA256. HTTP reads have a 12-second transport timeout and a 4096-byte
+response limit. Only HTTP 200 with exactly {endpoint:string} is a success.
+The 2048-byte endpoint and strictly-less-than-4096-byte successful response limits
+are defensive plugin limits, not BFF output guarantees. Oversized results fail with
+invalid_response (502); they are never truncated, rewritten or treated as absent links.
+Returned endpoints require HTTPS even in development; loopback HTTP is permitted
+only for the server's separate upstream profile-fetch origin, not for returned links.
+
+Errors: invalid_request (400), invalid_nonce/permission_denied (403),
+project_mismatch/store_not_connected/request_in_progress (409), configuration_error
+or invalid_response (502), upstream_failed (preserves upstream HTTP 400-599, including
+404 unpublished/off and 504 deadline; transport failures and other statuses become 502).
+Browser request_failed has the observed HTTP error status or null for network/timeout
+failure. Reads never retry automatically or save preferences. Existing publication
+writes retain their separate unknown-outcome handling and must not be retried automatically.
 
 == Installation ==
 
@@ -94,6 +150,9 @@ Visit [Clarity homepage](https://clarity.microsoft.com?utm_medium=wordpressInsta
 Check out more [frequently asked questions](https://docs.microsoft.com/en-us/clarity/faq) and our [documentation](https://docs.microsoft.com/en-us/clarity/faq).
 
 == Changelog ==
+= 0.10.41 =
+* Bugfix.
+
 = 0.10.40 =
 * Bugfix.
 

@@ -4,7 +4,7 @@
  * Plugin Name:       Microsoft Clarity
  * Plugin URI:        https://clarity.microsoft.com/
  * Description:       With data and session replay from Clarity, you'll see how people are using your site — where they get stuck and what they love.
- * Version:           0.10.40
+ * Version:           0.10.41
  * Author:            Microsoft
  * Author URI:        https://www.microsoft.com/en-us/
  * License:           MIT
@@ -306,6 +306,7 @@ function clrt_update_clarity_options_handler($action, $network_wide)
 			delete_option( BRANDAGENT_UCP_ENABLED_OPTION );
 			delete_option( BRANDAGENT_UCP_BACKEND_BASE_URL_OPTION );
 			delete_option( BRANDAGENT_UCP_DEVELOPMENT_FLIGHT_OPTION );
+			delete_option( BRANDAGENT_POPPY_ENABLED_OPTION );
 			delete_transient( 'brandagent_wp_connect_throttle' );
 			delete_transient( 'brandagent_connect_nonce' );
 			// Cleanup for the option used up to version 0.10.16. Should remove this after users migrate to 0.10.17+ where this option is no longer used.

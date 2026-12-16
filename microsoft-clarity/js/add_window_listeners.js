@@ -5,6 +5,7 @@ const MessageOperation = {
   WORDPRESS_CONNECT: 8,
   WORDPRESS_CONNECTOR_REQUEST: 16,
   WOOCOMMERCE_UCP_SETTINGS_REQUEST: 32,
+  WOOCOMMERCE_AI_CONNECTION_LINK_REQUEST: 64,
 };
 
 const CONNECTOR_OPERATIONS = {
@@ -13,10 +14,15 @@ const CONNECTOR_OPERATIONS = {
   validate_api_key: true,
   submit_api_key: true,
   apply_configuration: true,
-  apply_default_configuration: true,
+  operation_status: true,
   reauthorize: true,
   sync: true,
   disconnect: true,
+  email_inbox_status: true,
+  email_inbox_begin: true,
+  email_inbox_verify: true,
+  email_inbox_confirm: true,
+  email_inbox_disable: true,
 };
 
 // Origin of the embedded Clarity dashboard iframe. Injected from PHP (wp_localize_script) so it
@@ -45,7 +51,7 @@ const brandAgentUtf8ByteLength = (value) => {
       bytes += 2;
     } else if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) {
       const nextCodeUnit = value.charCodeAt(index + 1);
-      if (nextCodeUnit < 0xdc00 || nextCodeUnit > 0xdfff) {
+      if (!(nextCodeUnit >= 0xdc00 && nextCodeUnit <= 0xdfff)) {
         return null;
       }
       bytes += 4;
@@ -71,13 +77,34 @@ const brandAgentValidServiceId = (value) => {
 };
 
 const brandAgentValidDisplayName = (value) => {
+  if (value === null) {
+    return true;
+  }
   const bytes = typeof value === "string" ? brandAgentUtf8ByteLength(value) : null;
   return (
     bytes !== null &&
     value.length > 0 &&
     value.length <= CONNECTOR_MAXIMUM_DISPLAY_NAME_LENGTH &&
     value.trim() === value &&
-    !/[\x00-\x1F\x7F]/.test(value)
+    !/[\x00-\x1F\x7F-\x9F\u2028\u2029\u200E\u200F\u202A-\u202E\u2066-\u2069]/.test(value)
+  );
+};
+
+const brandAgentValidUuid = (value) =>
+  typeof value === "string" &&
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+
+const brandAgentValidServiceCatalogVersion = (value) =>
+  typeof value === "string" && /^v1:[a-f0-9]{64}$/.test(value);
+
+const brandAgentValidAuthorizationState = (value) => {
+  const bytes = typeof value === "string" ? brandAgentUtf8ByteLength(value) : null;
+  return (
+    bytes !== null &&
+    bytes > 0 &&
+    bytes <= 4096 &&
+    value.trim() === value &&
+    !/[\x00-\x20\x7F-\x9F\u2028\u2029\u200E\u200F\u202A-\u202E\u2066-\u2069]/.test(value)
   );
 };
 
@@ -129,6 +156,7 @@ const brandAgentParseApiKeyConfiguration = (configuration) => {
   if (
     configuration.mode !== "per_service" ||
     !Array.isArray(configuration.services) ||
+    configuration.services.length === 0 ||
     configuration.services.length > CONNECTOR_MAXIMUM_SERVICE_COUNT
   ) {
     return null;
@@ -215,6 +243,10 @@ const persistActiveProjectChange = () => {
     })
     .done(function (json) {
       projectChangeAjaxInFlight = false;
+
+      if (json && json.success && window.clarityBrandAgentConfig) {
+        window.clarityBrandAgentConfig.projectId = request.isRemoveRequest ? "" : request.postedMessage.id;
+      }
 
       // A newer request arrived while this AJAX call was running. Its write must run after this
       // one, even if the stale request succeeded, so the newest project always wins.
@@ -418,25 +450,48 @@ const brandAgentConnectorCallback = (event) => {
   const requestId = typeof postedMessage.requestId === "string" ? postedMessage.requestId : "";
   const operation = typeof postedMessage.connectorOperation === "string" ? postedMessage.connectorOperation : "";
   const providerId = typeof postedMessage.providerId === "string" ? postedMessage.providerId : "";
-  const hasReplacePendingAuthorization = Object.prototype.hasOwnProperty.call(
-    postedMessage,
-    "replacePendingAuthorization",
-  );
+  const isEmailInboxOperation = operation.startsWith("email_inbox_");
+  if (isEmailInboxOperation && event.source !== document.getElementById("clarity-embed-iframe")?.contentWindow) return;
+  const hasEmailInbox = Object.prototype.hasOwnProperty.call(postedMessage, "emailInbox");
+  const emailInbox = postedMessage.emailInbox;
+  const hasReplacePendingAuthorization =
+    Object.prototype.hasOwnProperty.call(postedMessage, "replacePendingAuthorization") &&
+    postedMessage.replacePendingAuthorization !== undefined;
   const replacePendingAuthorization = postedMessage.replacePendingAuthorization === true;
-  const hasExpectedAuthorizationVersion = Object.prototype.hasOwnProperty.call(
-    postedMessage,
-    "expectedAuthorizationVersion",
-  );
+  const hasExpectedAuthorizationVersion =
+    Object.prototype.hasOwnProperty.call(postedMessage, "expectedAuthorizationVersion") &&
+    postedMessage.expectedAuthorizationVersion !== undefined;
   const expectedAuthorizationVersion = postedMessage.expectedAuthorizationVersion;
+  const hasExpectedConfigurationRevision =
+    Object.prototype.hasOwnProperty.call(postedMessage, "expectedConfigurationRevision") &&
+    postedMessage.expectedConfigurationRevision !== undefined;
+  const expectedConfigurationRevision = postedMessage.expectedConfigurationRevision;
+  const hasServiceCatalogVersion =
+    Object.prototype.hasOwnProperty.call(postedMessage, "serviceCatalogVersion") &&
+    postedMessage.serviceCatalogVersion !== undefined;
+  const serviceCatalogVersion = postedMessage.serviceCatalogVersion;
+  const hasOperationId =
+    Object.prototype.hasOwnProperty.call(postedMessage, "operationId") &&
+    postedMessage.operationId !== undefined;
+  const operationId = postedMessage.operationId;
   const hasApiKey = Object.prototype.hasOwnProperty.call(postedMessage, "apiKey");
-  const hasDurationMinutes = Object.prototype.hasOwnProperty.call(postedMessage, "durationMinutes");
-  const hasConfiguration = Object.prototype.hasOwnProperty.call(postedMessage, "configuration");
+  const hasDurationMinutes =
+    Object.prototype.hasOwnProperty.call(postedMessage, "durationMinutes") &&
+    postedMessage.durationMinutes !== undefined;
+  const hasConfiguration =
+    Object.prototype.hasOwnProperty.call(postedMessage, "configuration") &&
+    postedMessage.configuration !== undefined;
   const isApiKeyValidation = operation === "validate_api_key";
   const isApiKeySubmission = operation === "submit_api_key";
   const isConfigurationApplication = operation === "apply_configuration";
+  const isOperationStatus = operation === "operation_status";
   const isApiKeyOperation = isApiKeyValidation || isApiKeySubmission;
-  const isDefaultConfiguration = operation === "apply_default_configuration";
-  const apiKey = postedMessage.apiKey;
+  const hasAuthorizationState =
+    (isApiKeySubmission || isApiKeyValidation || isConfigurationApplication || isOperationStatus) &&
+    Object.prototype.hasOwnProperty.call(postedMessage, "authorizationState") &&
+    postedMessage.authorizationState !== undefined;
+  const authorizationState = hasAuthorizationState ? postedMessage.authorizationState : undefined;
+  let apiKey = postedMessage.apiKey;
   const apiKeyBytes = typeof apiKey === "string" ? brandAgentUtf8ByteLength(apiKey) : null;
   const durationMinutes = postedMessage.durationMinutes;
   const configuration = isApiKeySubmission || isConfigurationApplication
@@ -444,6 +499,17 @@ const brandAgentConnectorCallback = (event) => {
     : null;
   const hasLegacyDuration =
     Number.isInteger(durationMinutes) && durationMinutes >= 1 && durationMinutes <= 1440;
+  const validOperationId = brandAgentValidUuid(operationId);
+  const validAuthorizationState = brandAgentValidAuthorizationState(authorizationState);
+  const validExpectedAuthorizationVersion =
+    Number.isInteger(expectedAuthorizationVersion) &&
+    expectedAuthorizationVersion > 0 &&
+    expectedAuthorizationVersion <= 2147483647;
+  const validExpectedConfigurationRevision =
+    Number.isInteger(expectedConfigurationRevision) &&
+    expectedConfigurationRevision > 0 &&
+    expectedConfigurationRevision <= 2147483647;
+  const validServiceCatalogVersion = brandAgentValidServiceCatalogVersion(serviceCatalogVersion);
   const nonce =
     typeof window !== "undefined" &&
     window.clarityBrandAgentConfig &&
@@ -467,9 +533,38 @@ const brandAgentConnectorCallback = (event) => {
     );
   };
 
+  const clearInMemoryApiKey = () => {
+    apiKey = null;
+    if (postedMessage && typeof postedMessage === "object" && Object.prototype.hasOwnProperty.call(postedMessage, "apiKey")) {
+      delete postedMessage.apiKey;
+    }
+  };
+
   if (!requestId || !CONNECTOR_OPERATIONS[operation] || !nonce) {
+    clearInMemoryApiKey();
     respond(false, null, { code: "invalid_request", message: "Invalid connector request." });
     return;
+  }
+
+  if (isEmailInboxOperation || hasEmailInbox) {
+    const expectedKeys = operation === "email_inbox_begin"
+      ? ["email", "generation"]
+      : operation === "email_inbox_verify" ? ["code", "generation"] : ["generation"];
+    const validFields = operation === "email_inbox_status"
+      ? !hasEmailInbox
+      : emailInbox && typeof emailInbox === "object" && !Array.isArray(emailInbox) &&
+        Object.keys(emailInbox).length === expectedKeys.length &&
+        expectedKeys.every((key) => Object.prototype.hasOwnProperty.call(emailInbox, key)) &&
+        Number.isInteger(emailInbox.generation) && emailInbox.generation >= 0 && emailInbox.generation <= 2147483647 &&
+        (operation !== "email_inbox_begin" || (typeof emailInbox.email === "string" &&
+          emailInbox.email.length <= 254 && /^[^\s@\x00-\x1f\x7f]+@[^\s@\x00-\x1f\x7f]+$/.test(emailInbox.email))) &&
+        (operation !== "email_inbox_verify" || (typeof emailInbox.code === "string" && /^[0-9]{6}$/.test(emailInbox.code.trim())));
+    if (!isEmailInboxOperation || providerId !== "email" || !validFields ||
+      hasReplacePendingAuthorization || hasExpectedAuthorizationVersion || hasApiKey || hasDurationMinutes || hasConfiguration ||
+      hasExpectedConfigurationRevision || hasServiceCatalogVersion || hasOperationId || hasAuthorizationState) {
+      respond(false, null, { code: "invalid_request", message: "Invalid inbox request." });
+      return;
+    }
   }
 
   const validApiKey =
@@ -479,51 +574,82 @@ const brandAgentConnectorCallback = (event) => {
     apiKeyBytes !== null &&
     apiKeyBytes <= 4096 &&
     apiKey.trim().length > 0 &&
-    !/[\x00-\x1F\x7F]/.test(apiKey);
+    !/[\x00-\x1F\x7F-\x9F\u2028\u2029\u200E\u200F\u202A-\u202E\u2066-\u2069]/.test(apiKey);
+  const validApiKeySubmissionConfiguration =
+    (!hasConfiguration && !hasDurationMinutes) ||
+    (hasConfiguration &&
+      !hasDurationMinutes &&
+      configuration !== null &&
+      configuration.mode !== "display_names") ||
+    (!hasConfiguration && hasLegacyDuration);
   const validApiKeySubmission =
     validApiKey &&
     isApiKeySubmission &&
-    ((hasConfiguration && configuration !== null && !hasDurationMinutes) ||
-      (!hasConfiguration && hasLegacyDuration));
+    validApiKeySubmissionConfiguration &&
+    hasOperationId === hasAuthorizationState &&
+    (!hasOperationId || validOperationId) &&
+    (!hasAuthorizationState || validAuthorizationState);
+  const validConfigurationApplication =
+    isConfigurationApplication &&
+    providerId === "housecallpro" &&
+    !hasApiKey &&
+    !hasDurationMinutes &&
+    !hasAuthorizationState &&
+    hasConfiguration &&
+    configuration !== null &&
+    (!hasOperationId || validOperationId) &&
+    (!hasExpectedConfigurationRevision || validExpectedConfigurationRevision) &&
+    (!hasServiceCatalogVersion || validServiceCatalogVersion);
+  const validOperationStatus =
+    isOperationStatus &&
+    providerId === "housecallpro" &&
+    hasOperationId &&
+    validOperationId &&
+    !hasApiKey &&
+    !hasDurationMinutes &&
+    !hasConfiguration &&
+    !hasAuthorizationState;
   if (
-    (isApiKeyValidation && (!validApiKey || hasDurationMinutes)) ||
+    (isApiKeyValidation && (!validApiKey || hasDurationMinutes || hasOperationId || hasAuthorizationState)) ||
     (isApiKeySubmission && !validApiKeySubmission) ||
-    (isConfigurationApplication &&
-      (providerId !== "housecallpro" ||
-        hasApiKey ||
-        hasDurationMinutes ||
-        !hasConfiguration ||
-        configuration === null)) ||
+    (isConfigurationApplication && !validConfigurationApplication) ||
+    (isOperationStatus && !validOperationStatus) ||
     (!isApiKeyOperation && hasApiKey) ||
     (!isApiKeySubmission && !isConfigurationApplication && hasConfiguration) ||
-    (!isApiKeyOperation && !isDefaultConfiguration && hasDurationMinutes) ||
-    (isDefaultConfiguration &&
-      (providerId !== "housecallpro" ||
-        !Number.isInteger(durationMinutes) ||
-        durationMinutes < 1 ||
-        durationMinutes > 1440))
+    (!isApiKeySubmission && hasDurationMinutes) ||
+    (!isApiKeySubmission && !isConfigurationApplication && !isOperationStatus && hasOperationId) ||
+    (!isConfigurationApplication && (hasExpectedConfigurationRevision || hasServiceCatalogVersion))
   ) {
+    clearInMemoryApiKey();
     respond(false, null, { code: "invalid_request", message: "Invalid connector request." });
     return;
   }
 
-  const hasPendingReplacementFields =
-    hasReplacePendingAuthorization || hasExpectedAuthorizationVersion;
   const validReplacePendingAuthorization =
     !hasReplacePendingAuthorization || typeof postedMessage.replacePendingAuthorization === "boolean";
-  const validPendingReplacement =
-    (operation === "reauthorize" || isApiKeySubmission) &&
-    replacePendingAuthorization &&
-    Number.isInteger(expectedAuthorizationVersion) &&
-    expectedAuthorizationVersion > 0 &&
-    expectedAuthorizationVersion <= 2147483647;
-  const pendingReplacementAllowed = operation === "reauthorize" || isApiKeySubmission;
+  const validReauthorizeReplacement =
+    operation === "reauthorize" &&
+    (!hasReplacePendingAuthorization && !hasExpectedAuthorizationVersion
+      ? true
+      : validReplacePendingAuthorization &&
+        replacePendingAuthorization &&
+        hasExpectedAuthorizationVersion &&
+        validExpectedAuthorizationVersion);
+  const validSubmitReplacement =
+    isApiKeySubmission &&
+    validReplacePendingAuthorization &&
+    (!replacePendingAuthorization
+      ? !hasExpectedAuthorizationVersion
+      : hasExpectedAuthorizationVersion && validExpectedAuthorizationVersion);
+  const validApplyConfigVersion =
+    isConfigurationApplication &&
+    !hasReplacePendingAuthorization &&
+    (!hasExpectedAuthorizationVersion || validExpectedAuthorizationVersion);
   if (
-    hasPendingReplacementFields &&
-      (!pendingReplacementAllowed ||
-        !validReplacePendingAuthorization ||
-        (replacePendingAuthorization ? !validPendingReplacement : hasExpectedAuthorizationVersion))
+    (hasReplacePendingAuthorization || hasExpectedAuthorizationVersion) &&
+    !(validReauthorizeReplacement || validSubmitReplacement || validApplyConfigVersion)
   ) {
+    clearInMemoryApiKey();
     respond(false, null, { code: "invalid_request", message: "Invalid connector request." });
     return;
   }
@@ -534,55 +660,96 @@ const brandAgentConnectorCallback = (event) => {
     operation: operation,
     providerId: providerId,
   };
-  if (validPendingReplacement) {
+  if (isEmailInboxOperation && hasEmailInbox) {
+    requestData.emailInbox = operation === "email_inbox_verify"
+      ? { generation: emailInbox.generation, code: emailInbox.code.trim() }
+      : emailInbox;
+  }
+  if (replacePendingAuthorization) {
     requestData.replacePendingAuthorization = true;
+  }
+  if (hasExpectedAuthorizationVersion) {
     requestData.expectedAuthorizationVersion = expectedAuthorizationVersion;
+  }
+  if (hasOperationId) {
+    requestData.operationId = operationId;
+  }
+  if (isApiKeySubmission && hasAuthorizationState) {
+    requestData.authorizationState = authorizationState;
+  }
+  if (isConfigurationApplication && hasExpectedConfigurationRevision) {
+    requestData.expectedConfigurationRevision = expectedConfigurationRevision;
+  }
+  if (isConfigurationApplication && hasServiceCatalogVersion) {
+    requestData.serviceCatalogVersion = serviceCatalogVersion;
   }
   if (isApiKeyOperation) {
     requestData.apiKey = apiKey;
   }
   if (isApiKeySubmission || isConfigurationApplication) {
     if (configuration !== null) {
-      requestData.configuration = configuration;
-    } else if (isApiKeySubmission) {
+      requestData.configuration = JSON.stringify(configuration);
+    } else if (isApiKeySubmission && hasDurationMinutes) {
       requestData.durationMinutes = durationMinutes;
     }
-  } else if (isDefaultConfiguration) {
-    requestData.durationMinutes = durationMinutes;
   }
+  clearInMemoryApiKey();
 
-  jQuery
-    .ajax({
-      method: "POST",
-      url: ajaxurl,
-      data: requestData,
-      dataType: "json",
-    })
+  const buildConnectorError = (payload) => {
+    const error = {
+      code: (payload && payload.code) || "connector_request_failed",
+      message: (payload && payload.message) || "The connector request failed.",
+      connector: (payload && payload.connector) || null,
+    };
+    if (payload && typeof payload === "object") {
+      if (Array.isArray(payload.services)) {
+        error.services = payload.services;
+      }
+      if (payload.operation && typeof payload.operation === "object") {
+        error.operation = payload.operation;
+      }
+      if (typeof payload.operationId === "string") {
+        error.operationId = payload.operationId;
+      }
+      if (typeof payload.authorizationCompleted === "boolean") {
+        error.authorizationCompleted = payload.authorizationCompleted;
+      }
+      if (typeof payload.configurationApplied === "boolean") {
+        error.configurationApplied = payload.configurationApplied;
+      }
+      if (typeof payload.configurationErrorCode === "string") {
+        error.configurationErrorCode = payload.configurationErrorCode;
+      }
+    }
+    return error;
+  };
+
+  const request = jQuery.ajax({
+    method: "POST",
+    url: ajaxurl,
+    data: requestData,
+    dataType: "json",
+  });
+  delete requestData.apiKey;
+  delete requestData.authorizationState;
+
+  request
     .done(function (json) {
       if (json && json.success) {
         respond(true, json.data, null);
         return;
       }
-      const message =
-        (json && json.data && json.data.message) || "The connector request failed.";
-      const code = (json && json.data && json.data.code) || "connector_request_failed";
-      respond(false, null, {
-        code: code,
-        message: message,
-        connector: (json && json.data && json.data.connector) || null,
-      });
+      respond(false, null, buildConnectorError(json && json.data));
     })
     .fail(function (xhr) {
       const payload = xhr && xhr.responseJSON && xhr.responseJSON.data;
-      respond(false, null, {
-        code: (payload && payload.code) || "connector_request_failed",
-        message: (payload && payload.message) || "The connector request failed.",
-        connector: (payload && payload.connector) || null,
-      });
+      respond(false, null, buildConnectorError(payload));
     });
 };
 
 window.addEventListener("message", brandAgentConnectorCallback, false);
+
+const UCP_SETTINGS_FEATURES = ["ucpProfilePublication", "poppyProfilePublication"];
 
 let ucpSettingsInFlight = false;
 
@@ -610,12 +777,14 @@ const brandAgentUcpSettingsCallback = (event) => {
       ["invalid_nonce", "permission_denied", "store_not_connected", "invalid_request", "project_mismatch"].includes(code);
     respond(false, null, code, !rejected);
   };
-  const fields = ["operation", "requestId", "ucpOperation", "projectId", "enabled"];
+  const fields = ["operation", "requestId", "ucpOperation", "projectId", "enabled", "feature"];
+  const hasFeature = Object.prototype.hasOwnProperty.call(request, "feature");
   if (
     typeof request.requestId !== "string" || !/^[a-zA-Z0-9-]{1,100}$/.test(request.requestId) ||
     typeof request.projectId !== "string" || !/^[a-zA-Z0-9]+$/.test(request.projectId) ||
     !["get", "set"].includes(request.ucpOperation) ||
     Object.keys(request).some((key) => !fields.includes(key)) ||
+    (hasFeature && (typeof request.feature !== "string" || !UCP_SETTINGS_FEATURES.includes(request.feature))) ||
     (request.ucpOperation === "set" ? typeof request.enabled !== "boolean" : "enabled" in request)
   ) {
     respond(false, null, "invalid_request");
@@ -632,6 +801,7 @@ const brandAgentUcpSettingsCallback = (event) => {
     ucpOperation: request.ucpOperation,
     projectId: request.projectId,
   };
+  if (hasFeature) data.feature = request.feature;
   if (request.ucpOperation === "set") data.enabled = request.enabled ? "true" : "false";
   ucpSettingsInFlight = true;
   jQuery.ajax({ method: "POST", url: ajaxurl, data, dataType: "json", timeout: 20000 })
@@ -640,9 +810,12 @@ const brandAgentUcpSettingsCallback = (event) => {
       if (
         json?.success === true && json.data?.projectId === request.projectId &&
         typeof json.data.enabled === "boolean" &&
-        (request.ucpOperation === "get" || json.data.enabled === request.enabled)
+        (request.ucpOperation === "get" || json.data.enabled === request.enabled) &&
+        (!hasFeature ? !("feature" in json.data) : json.data.feature === request.feature)
       ) {
-        respond(true, { projectId: json.data.projectId, enabled: json.data.enabled });
+        const responseData = { projectId: json.data.projectId, enabled: json.data.enabled };
+        if (hasFeature) responseData.feature = json.data.feature;
+        respond(true, responseData);
       } else {
         rejectResponse(json, "invalid_response");
       }
@@ -654,3 +827,91 @@ const brandAgentUcpSettingsCallback = (event) => {
 };
 
 window.addEventListener("message", brandAgentUcpSettingsCallback, false);
+
+let aiConnectionLinkInFlight = false;
+
+const brandAgentAiConnectionLinkCallback = (event) => {
+  const request = event.data;
+  if (!request || typeof request !== "object" || Array.isArray(request) ||
+    request.operation !== MessageOperation.WOOCOMMERCE_AI_CONNECTION_LINK_REQUEST) return;
+  const iframe = document.getElementById("clarity-embed-iframe");
+  // Unlike legacy listeners, the negotiated link bridge requires the PHP-injected origin.
+  if (!window.clarityBrandAgentConfig?.trustedOrigin || event.origin !== TRUSTED_CLARITY_ORIGIN ||
+    !iframe || !event.source || event.source !== iframe.contentWindow) return;
+
+  const respond = (success, endpoint, code, status = null) => {
+    event.source.postMessage({
+      type: "WOOCOMMERCE_AI_CONNECTION_LINK_RESPONSE",
+      operation: MessageOperation.WOOCOMMERCE_AI_CONNECTION_LINK_REQUEST,
+      requestId: request.requestId,
+      projectId: request.projectId,
+      aiConnectionOperation: request.aiConnectionOperation,
+      feature: request.feature,
+      success,
+      data: success ? { endpoint } : null,
+      error: success ? null : { code, status, message: "The published AI connection link could not be read." },
+    }, TRUSTED_CLARITY_ORIGIN);
+  };
+  const fields = ["operation", "requestId", "projectId", "aiConnectionOperation", "feature"];
+  if (Object.keys(request).length !== fields.length || Object.keys(request).some((key) => !fields.includes(key)) ||
+    typeof request.requestId !== "string" || !/^[a-zA-Z0-9-]{1,100}$/.test(request.requestId) ||
+    typeof request.projectId !== "string" || !/^[a-zA-Z0-9]+$/.test(request.projectId) ||
+    request.aiConnectionOperation !== "get" || request.feature !== "ucpProfilePublication") {
+    respond(false, null, "invalid_request", 400);
+    return;
+  }
+  if (request.projectId !== window.clarityBrandAgentConfig?.projectId) {
+    respond(false, null, "project_mismatch", 409);
+    return;
+  }
+  const nonce = window.clarityBrandAgentConfig?.aiConnectionLinkNonce;
+  if (!nonce || aiConnectionLinkInFlight) {
+    respond(false, null, nonce ? "request_in_progress" : "permission_denied", nonce ? 409 : 403);
+    return;
+  }
+  const rejectResponse = (json, fallbackCode, status) => {
+    const codes = ["invalid_nonce", "permission_denied", "store_not_connected", "invalid_request",
+      "project_mismatch", "upstream_failed", "invalid_response", "configuration_error"];
+    const code = json?.success === false && codes.includes(json?.data?.code) ? json.data.code : fallbackCode;
+    respond(false, null, code, Number.isInteger(status) && status >= 400 && status <= 599 ? status : null);
+  };
+  aiConnectionLinkInFlight = true;
+  jQuery.ajax({
+    method: "POST", url: ajaxurl, dataType: "json", timeout: 20000,
+    data: { action: "brandagent_ai_connection_link", nonce, requestId: request.requestId,
+      projectId: request.projectId, aiConnectionOperation: "get", feature: "ucpProfilePublication" },
+  })
+    .done((json) => {
+      aiConnectionLinkInFlight = false;
+      const data = json?.data;
+      const endpointBytes = typeof data?.endpoint === "string" ? brandAgentUtf8ByteLength(data.endpoint) : null;
+      if (request.projectId !== window.clarityBrandAgentConfig?.projectId) {
+        respond(false, null, "project_mismatch", 409);
+        return;
+      }
+      if (json?.success === true && data && Object.keys(data).length === 5 &&
+        data.requestId === request.requestId && data.projectId === request.projectId &&
+        data.aiConnectionOperation === "get" && data.feature === request.feature &&
+        typeof data.endpoint === "string" && data.endpoint.startsWith("https://") &&
+        endpointBytes !== null && endpointBytes > 0 && endpointBytes <= 2048 &&
+        !/[^\x21-\x7e]/.test(data.endpoint) && !data.endpoint.includes("\\")) {
+        try {
+          const endpoint = new URL(data.endpoint);
+          if (endpoint.protocol === "https:" && endpoint.hostname && !endpoint.username && !endpoint.password &&
+            !data.endpoint.includes("#") && !data.endpoint.includes("?")) {
+            respond(true, data.endpoint);
+            return;
+          }
+        } catch {
+          // Malformed successful responses are explicit failures, not absent links.
+        }
+      }
+      rejectResponse(json, "invalid_response", 502);
+    })
+    .fail((xhr) => {
+      aiConnectionLinkInFlight = false;
+      rejectResponse(xhr?.responseJSON, "request_failed", xhr?.status);
+    });
+};
+
+window.addEventListener("message", brandAgentAiConnectionLinkCallback, false);
