@@ -451,7 +451,6 @@ const brandAgentConnectorCallback = (event) => {
   const operation = typeof postedMessage.connectorOperation === "string" ? postedMessage.connectorOperation : "";
   const providerId = typeof postedMessage.providerId === "string" ? postedMessage.providerId : "";
   const isEmailInboxOperation = operation.startsWith("email_inbox_");
-  if (isEmailInboxOperation && event.source !== document.getElementById("clarity-embed-iframe")?.contentWindow) return;
   const hasEmailInbox = Object.prototype.hasOwnProperty.call(postedMessage, "emailInbox");
   const emailInbox = postedMessage.emailInbox;
   const hasReplacePendingAuthorization =
