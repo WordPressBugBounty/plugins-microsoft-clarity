@@ -4,7 +4,7 @@
  * Plugin Name:       Microsoft Clarity
  * Plugin URI:        https://clarity.microsoft.com/
  * Description:       With data and session replay from Clarity, you'll see how people are using your site — where they get stuck and what they love.
- * Version:           0.10.42
+ * Version:           0.10.43
  * Author:            Microsoft
  * Author URI:        https://www.microsoft.com/en-us/
  * License:           MIT
@@ -303,10 +303,11 @@ function clrt_update_clarity_options_handler($action, $network_wide)
 			// removed the plugin from.
 			delete_option( 'brandagent_wp_connect_optin' );
 			delete_option( 'brandagent_wp_connect_attempts' );
-			delete_option( BRANDAGENT_UCP_ENABLED_OPTION );
+			delete_option( 'brandagent_ucp_enabled' );
 			delete_option( BRANDAGENT_UCP_BACKEND_BASE_URL_OPTION );
 			delete_option( BRANDAGENT_UCP_DEVELOPMENT_FLIGHT_OPTION );
-			delete_option( BRANDAGENT_POPPY_ENABLED_OPTION );
+			// Clean up stale local Poppy opt-in option saved by earlier test installs.
+			delete_option( 'brandagent_poppy_enabled' );
 			delete_transient( 'brandagent_wp_connect_throttle' );
 			delete_transient( 'brandagent_connect_nonce' );
 			// Cleanup for the option used up to version 0.10.16. Should remove this after users migrate to 0.10.17+ where this option is no longer used.
@@ -660,6 +661,11 @@ function clarity_invalidate_latest_version_transient_on_update($upgrader_object,
 	}
 
 	delete_transient('clarity_is_latest_plugin_version');
+
+	// Drop persisted rewrite rules on plugin install/update so obsolete discovery
+	// rewrite rules (e.g. from 0.10.41-0.10.42) are cleared and updated UCP rules
+	// regenerate cleanly on the next lookup.
+	delete_option('rewrite_rules');
 
 	// A plugin update is also the recovery lever for a moved BrandAgent backend: drop the cached backend
 	// URL (24h TTL) that content webhooks post to, so the new version re-fetches instead of posting to a

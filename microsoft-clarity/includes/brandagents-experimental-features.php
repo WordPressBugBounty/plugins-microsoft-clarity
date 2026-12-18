@@ -5,8 +5,9 @@
  * Serves `/.well-known/ucp`, pinned UCP version leaves (`/.well-known/ucp/2026-08-25`
  * and `/.well-known/ucp/2026-04-08`), and `/.well-known/poppy.json` from the SITE
  * ROOT by proxying them to the Brand Agent backend, which owns the manifests. Also
- * returns a clean HTTP 404 on `/.well-known/oauth-protected-resource` for eligible
- * stores when no physical file exists (Poppy 1.0 §3.2).
+ * returns a clean fallback HTTP 404 on `/.well-known/oauth-protected-resource`
+ * during late `template_redirect` (priority 99) for eligible root installs when no
+ * physical file or third-party WordPress handler serves it (Poppy 1.0 §3.2).
  *
  * The upstream path is keyed by the normalized store URL, which is the same
  * advertiser id used everywhere else in this plugin (see
@@ -30,23 +31,17 @@ const BRANDAGENT_UCP_QUERY_VAR = 'brandagent_ucp';
 /** Query var for pinned UCP version leaf routes (e.g. 2026-08-25, 2026-04-08). */
 const BRANDAGENT_UCP_VERSION_QUERY_VAR = 'brandagent_ucp_version';
 
-/** Query var for non-UCP .well-known routes (poppy.json, oauth-protected-resource). */
-const BRANDAGENT_WELL_KNOWN_QUERY_VAR = 'brandagent_well_known';
-
 /** Upstream request timeout, in seconds. */
 const BRANDAGENT_UCP_TIMEOUT = 10;
 
 /** Proxy contract version advertised to the Brand Agents backend. */
 const BRANDAGENT_WELL_KNOWN_PROXY_VERSION = '2';
 
-/** Public HTTP and transient cache TTL (in seconds) for 200 JSON discovery responses. */
+/** Public HTTP Cache-Control max-age (in seconds) for 200 JSON discovery responses. */
 const BRANDAGENT_WELL_KNOWN_CACHE_TTL = 60;
 
 /** Maximum upstream discovery response size, in bytes (128 KiB). */
 const BRANDAGENT_WELL_KNOWN_MAX_RESPONSE_BYTES = 131072;
-
-/** Transient tracking cached .well-known transient keys for reliable invalidation. */
-const BRANDAGENT_WELL_KNOWN_CACHE_INDEX_TRANSIENT = 'ba_wk_keys';
 
 /** Feature name for UCP profile publication in /brandagent/feature-settings. */
 const BRANDAGENT_UCP_FEATURE_NAME = 'ucpProfilePublication';
@@ -60,23 +55,8 @@ const BRANDAGENT_UCP_BACKEND_BASE_URL_OPTION = 'brandagent_ucp_backend_base_url'
 /** Administrator opt-in for sending the UCP flight to the selected backend. */
 const BRANDAGENT_UCP_DEVELOPMENT_FLIGHT_OPTION = 'brandagent_ucp_development_flight';
 
-/** Administrator opt-in for Poppy 1.0 and UCP 2026-08-25 discovery features (default off). */
-const BRANDAGENT_POPPY_ENABLED_OPTION = 'brandagent_poppy_enabled';
-
 /** Brand Agents flight that exposes the UCP and MCP endpoints. */
 const BRANDAGENT_UCP_DEVELOPMENT_FLIGHT = 'EnableUCPMCPEndpoints';
-
-/**
- * Whether the Poppy 1.0 and UCP 2026-08-25 discovery feature flag is enabled.
- *
- * Defaults to false (0) so existing UCP behavior remains byte-for-byte intact
- * until an administrator opts in on the experimental-features page.
- *
- * @return bool
- */
-function brandagent_poppy_is_feature_enabled() {
-	return 1 === (int) get_option( BRANDAGENT_POPPY_ENABLED_OPTION, 0 );
-}
 
 /**
  * Supported pinned UCP version leaf identifiers.
@@ -93,14 +73,10 @@ function brandagent_ucp_supported_versions() {
  * @return array<int, string>
  */
 function brandagent_feature_settings_allowed_features() {
-	if ( brandagent_poppy_is_feature_enabled() ) {
-		return array(
-			BRANDAGENT_UCP_FEATURE_NAME,
-			BRANDAGENT_POPPY_FEATURE_NAME,
-		);
-	}
-
-	return array( BRANDAGENT_UCP_FEATURE_NAME );
+	return array(
+		BRANDAGENT_UCP_FEATURE_NAME,
+		BRANDAGENT_POPPY_FEATURE_NAME,
+	);
 }
 
 /** Whether the UCP settings bridge can operate for this connection. */
@@ -338,10 +314,6 @@ function brandagent_ucp_settings_request( $operation, $project_id, $enabled = fa
 		return new WP_Error( 'invalid_response', 'Clarity returned an unconfirmed UCP setting.' );
 	}
 
-	if ( 'set' === $operation && brandagent_poppy_is_feature_enabled() ) {
-		brandagent_well_known_invalidate_cache();
-	}
-
 	return $data;
 }
 
@@ -424,12 +396,6 @@ function brandagent_ucp_register_experimental_settings() {
 		BRANDAGENT_UCP_DEVELOPMENT_FLIGHT_OPTION,
 		'brandagent_ucp_sanitize_enabled'
 	);
-
-	register_setting(
-		'brandagent_ucp_feature_settings',
-		BRANDAGENT_POPPY_ENABLED_OPTION,
-		'brandagent_ucp_sanitize_enabled'
-	);
 }
 add_action( 'admin_init', 'brandagent_ucp_register_experimental_settings' );
 
@@ -456,7 +422,6 @@ function brandagent_render_experimental_features_page() {
 
 	$override           = (string) get_option( BRANDAGENT_UCP_BACKEND_BASE_URL_OPTION, '' );
 	$development_flight = 1 === (int) get_option( BRANDAGENT_UCP_DEVELOPMENT_FLIGHT_OPTION, 0 );
-	$poppy_enabled      = brandagent_poppy_is_feature_enabled();
 	?>
 	<div class="wrap brandagents-experimental-features">
 		<h1>Brand Agents Experimental Features</h1>
@@ -486,7 +451,7 @@ function brandagent_render_experimental_features_page() {
 					<p>Publish <code>/.well-known/ucp</code> and <code>/.well-known/poppy.json</code> so compatible agents can discover this store's Brand Agents capabilities. This requires a Brand Agents connection. Production normally requires the Brand Agents <code>global.EnableUCPMCPEndpoints</code> feature flag; test requests can use the feature flight configured below.</p>
 				</div>
 			</div>
-			<p>Manage UCP and Poppy publication in Clarity's Brand Agent configuration. Legacy <code>/.well-known/ucp</code> discovery is controlled by the saved Brand Agents capability alone; Poppy 1.0 and UCP 2026-08-25 endpoints require both the saved Brand Agents capability and the default-off local feature flag in Feature Settings below.</p>
+			<p>Manage UCP and Poppy publication in Clarity's Brand Agent configuration. Saved Brand Agents capabilities and server-side rollout flights control discovery; there is no separate WordPress opt-in.</p>
 
 			<details class="brandagent-feature-settings">
 				<summary><span class="dashicons dashicons-admin-generic" aria-hidden="true"></span>Feature Settings</summary>
@@ -528,23 +493,6 @@ function brandagent_render_experimental_features_page() {
 									<p class="description">Applied to the selected Brand Agents environment, including production when the development URL is blank. Leave unchecked for normal production requests.</p>
 								</td>
 							</tr>
-							<tr>
-								<th scope="row">Poppy 1.0 &amp; UCP 2026-08-25</th>
-								<td>
-									<input type="hidden" name="<?php echo esc_attr( BRANDAGENT_POPPY_ENABLED_OPTION ); ?>" value="0" />
-									<label for="brandagent-poppy-enabled">
-										<input
-											type="checkbox"
-											id="brandagent-poppy-enabled"
-											name="<?php echo esc_attr( BRANDAGENT_POPPY_ENABLED_OPTION ); ?>"
-											value="1"
-											<?php checked( $poppy_enabled ); ?>
-										/>
-										Enable Poppy 1.0 &amp; UCP 2026-08-25 discovery endpoints
-									</label>
-									<p class="description">Enables <code>/.well-known/poppy.json</code>, pinned <code>/.well-known/ucp/{version}</code> leaves, <code>/.well-known/oauth-protected-resource</code> 404 handling, 60-second discovery caching, plain WordPress discovery proxying, and <code>poppyProfilePublication</code> feature settings. Leave unchecked to preserve legacy UCP behavior.</p>
-								</td>
-							</tr>
 						</table>
 						<?php submit_button( 'Save Feature Settings' ); ?>
 					</form>
@@ -556,46 +504,98 @@ function brandagent_render_experimental_features_page() {
 }
 
 /**
- * Register the rewrite rules for Brand Agents .well-known discovery endpoints.
+ * Rewrite-rule regex patterns owned by Brand Agents UCP discovery endpoints.
+ *
+ * @return array<int, string>
+ */
+function brandagent_ucp_rewrite_rule_patterns() {
+	$versions_pattern = implode( '|', brandagent_ucp_supported_versions() );
+
+	return array(
+		'^\.well-known/ucp/?$',
+		'^\.well-known/ucp/(' . $versions_pattern . ')/?$',
+	);
+}
+
+/**
+ * Whether WP::parse_request() matched one of this plugin's own UCP rewrite rules.
+ *
+ * @param object|null $wp Optional WP instance passed to parse_request.
+ * @return bool
+ */
+function brandagent_ucp_matched_own_rewrite_rule( $wp = null ) {
+	return is_object( $wp )
+		&& isset( $wp->matched_rule )
+		&& is_string( $wp->matched_rule )
+		&& in_array( $wp->matched_rule, brandagent_ucp_rewrite_rule_patterns(), true );
+}
+
+/**
+ * Register the rewrite rules for Brand Agents UCP discovery endpoints.
  *
  * Called from brandagent_register_routes() on `init` and again on activation
  * before flush_rewrite_rules(), matching how the existing Brand Agent proxy
- * routes are registered.
+ * routes are registered. `/.well-known/poppy.json` (on `parse_request`) and
+ * `/.well-known/oauth-protected-resource` (fallback 404 on late
+ * `template_redirect`) are matched directly off REQUEST_URI so they work
+ * without requiring rewrite flushes.
  */
 function brandagent_ucp_register_routes() {
+	$patterns = brandagent_ucp_rewrite_rule_patterns();
+
 	add_rewrite_rule(
-		'^\.well-known/ucp/?$',
+		$patterns[0],
 		'index.php?' . BRANDAGENT_UCP_QUERY_VAR . '=1',
 		'top'
 	);
 
-	if ( ! brandagent_poppy_is_feature_enabled() ) {
-		return;
-	}
-
-	$versions_pattern = implode( '|', brandagent_ucp_supported_versions() );
-
 	add_rewrite_rule(
-		'^\.well-known/ucp/(' . $versions_pattern . ')/?$',
+		$patterns[1],
 		'index.php?' . BRANDAGENT_UCP_QUERY_VAR . '=1&' . BRANDAGENT_UCP_VERSION_QUERY_VAR . '=$matches[1]',
-		'top'
-	);
-
-	add_rewrite_rule(
-		'^\.well-known/poppy\.json$',
-		'index.php?' . BRANDAGENT_WELL_KNOWN_QUERY_VAR . '=poppy',
-		'top'
-	);
-
-	add_rewrite_rule(
-		'^\.well-known/oauth-protected-resource$',
-		'index.php?' . BRANDAGENT_WELL_KNOWN_QUERY_VAR . '=oauth-protected-resource',
 		'top'
 	);
 }
 
 /**
- * Expose the discovery query vars so WP keeps them when the rewrite rules match.
+ * Clear stale persisted discovery rewrite rules left by upgrades (e.g. obsolete
+ * 0.10.41-0.10.42 top-priority `poppy.json` / `oauth-protected-resource` rules,
+ * or pre-0.10.41 UCP rules missing pinned version leaves) without adding new
+ * options or steady-state DB writes.
+ *
+ * Runs on `init` (priority 20, after `brandagent_register_routes()` at priority
+ * 10 and before `WP::parse_request()`), so automatic updates clear stale rules
+ * on the very first frontend request without waiting for an admin visit.
+ */
+function brandagent_well_known_cleanup_stale_rewrite_rules() {
+	if ( function_exists( 'wp_installing' ) && wp_installing() ) {
+		return;
+	}
+
+	$rules = get_option( 'rewrite_rules' );
+	if ( ! is_array( $rules ) ) {
+		return;
+	}
+
+	$patterns       = brandagent_ucp_rewrite_rule_patterns();
+	$has_stale_rule = ( isset( $rules['^\.well-known/poppy\.json$'] )
+		&& 'index.php?brandagent_well_known=poppy' === $rules['^\.well-known/poppy\.json$'] )
+		|| ( isset( $rules['^\.well-known/oauth-protected-resource$'] )
+			&& 'index.php?brandagent_well_known=oauth-protected-resource' === $rules['^\.well-known/oauth-protected-resource$'] )
+		|| ( isset( $rules[ $patterns[0] ] )
+			&& 'index.php?' . BRANDAGENT_UCP_QUERY_VAR . '=1' === $rules[ $patterns[0] ]
+			&& ! isset( $rules[ $patterns[1] ] ) );
+
+	if ( $has_stale_rule ) {
+		delete_option( 'rewrite_rules' );
+		if ( isset( $GLOBALS['wp_rewrite'] ) && is_object( $GLOBALS['wp_rewrite'] ) ) {
+			$GLOBALS['wp_rewrite']->rules = null;
+		}
+	}
+}
+add_action( 'init', 'brandagent_well_known_cleanup_stale_rewrite_rules', 20 );
+
+/**
+ * Expose the UCP query vars so WP keeps them when the rewrite rules match.
  *
  * @param array $vars Registered query vars.
  * @return array
@@ -603,7 +603,6 @@ function brandagent_ucp_register_routes() {
 function brandagent_ucp_register_query_vars( $vars ) {
 	$vars[] = BRANDAGENT_UCP_QUERY_VAR;
 	$vars[] = BRANDAGENT_UCP_VERSION_QUERY_VAR;
-	$vars[] = BRANDAGENT_WELL_KNOWN_QUERY_VAR;
 	return $vars;
 }
 add_filter( 'query_vars', 'brandagent_ucp_register_query_vars' );
@@ -624,51 +623,62 @@ function brandagent_well_known_get_query_var( $name, $wp = null ) {
 }
 
 /**
+ * Whether a discovery query var was supplied directly via $_GET, $_POST, or the
+ * raw query string rather than internally populated by a WordPress rewrite rule.
+ *
+ * Rejecting request-supplied discovery query vars prevents public query-var spoofing
+ * (e.g. GET /?brandagent_ucp=1 or POST overrides) from poisoning CDN caches on
+ * arbitrary storefront URLs.
+ *
+ * @param string $name            Query var name.
+ * @param string $raw_request_uri Optional raw REQUEST_URI value.
+ * @return bool
+ */
+function brandagent_well_known_query_var_is_spoofed( $name, $raw_request_uri = '' ) {
+	if ( isset( $_GET ) && is_array( $_GET ) && array_key_exists( $name, $_GET ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Checking presence only to reject spoofed public query vars.
+		return true;
+	}
+
+	if ( isset( $_POST ) && is_array( $_POST ) && array_key_exists( $name, $_POST ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Checking presence only to reject spoofed public query vars.
+		return true;
+	}
+
+	$query_string = '';
+	if ( '' !== $raw_request_uri ) {
+		$query_pos = strpos( $raw_request_uri, '?' );
+		if ( false !== $query_pos ) {
+			$query_string = (string) substr( $raw_request_uri, $query_pos + 1 );
+		}
+	}
+	if ( '' === $query_string && isset( $_SERVER['QUERY_STRING'] ) && is_string( $_SERVER['QUERY_STRING'] ) ) {
+		$query_string = $_SERVER['QUERY_STRING'];
+	}
+
+	if ( '' !== $query_string ) {
+		$parsed = array();
+		parse_str( $query_string, $parsed );
+		if ( array_key_exists( $name, $parsed ) ) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/**
  * Match the current request against the supported .well-known discovery routes.
  *
- * Checks rewritten query vars first, then falls back to REQUEST_URI so the
- * endpoints work even when permalink structure is plain or rewrite rules have
- * not yet been flushed. Enforces exact-path and no-query-string rules for
- * /.well-known/poppy.json (even when WordPress trims trailing slashes before
- * applying rewrite rules).
+ * Checks rewritten UCP query vars first (ignoring any query var supplied via
+ * $_GET / query string and verifying the request path suffix), then falls back
+ * to REQUEST_URI so all endpoints work on both pretty and plain permalinks and
+ * on installs whose rewrite rules have not been flushed. Enforces exact-path
+ * and no-query-string rules for /.well-known/poppy.json.
  *
  * @param object|null $wp Optional WP instance passed to parse_request.
  * @return array<string, string>|null Matched route metadata, or null when not matched.
  */
 function brandagent_well_known_match_request( $wp = null ) {
-	if ( ! brandagent_poppy_is_feature_enabled() ) {
-		if ( 1 === intval( brandagent_well_known_get_query_var( BRANDAGENT_UCP_QUERY_VAR, $wp ) ) ) {
-			$version = brandagent_well_known_get_query_var( BRANDAGENT_UCP_VERSION_QUERY_VAR, $wp );
-			if ( is_string( $version ) && '' !== $version ) {
-				return null;
-			}
-			return array(
-				'type'          => 'ucp',
-				'version'       => '',
-				'upstream_path' => '/.well-known/ucp',
-				'cache_route'   => 'ucp',
-			);
-		}
-
-		if ( ! isset( $_SERVER['REQUEST_URI'] ) || ! is_string( $_SERVER['REQUEST_URI'] ) ) {
-			return null;
-		}
-
-		$request_uri = sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ) );
-		$path        = brandagent_ucp_parse_url( $request_uri, PHP_URL_PATH );
-		if ( is_string( $path ) && '/.well-known/ucp' === rtrim( $path, '/' ) ) {
-			return array(
-				'type'          => 'ucp',
-				'version'       => '',
-				'upstream_path' => '/.well-known/ucp',
-				'cache_route'   => 'ucp',
-			);
-		}
-
-		return null;
-	}
-
-	$raw_request_uri = isset( $_SERVER['REQUEST_URI'] ) && is_string( $_SERVER['REQUEST_URI'] )
+	$raw_request_uri  = isset( $_SERVER['REQUEST_URI'] ) && is_string( $_SERVER['REQUEST_URI'] )
 		? wp_unslash( $_SERVER['REQUEST_URI'] )
 		: '';
 	$query_pos        = '' !== $raw_request_uri ? strpos( $raw_request_uri, '?' ) : false;
@@ -676,55 +686,45 @@ function brandagent_well_known_match_request( $wp = null ) {
 	$has_query_string = false !== $query_pos
 		|| ( isset( $_SERVER['QUERY_STRING'] ) && is_string( $_SERVER['QUERY_STRING'] ) && '' !== $_SERVER['QUERY_STRING'] );
 
-	$well_known_var = brandagent_well_known_get_query_var( BRANDAGENT_WELL_KNOWN_QUERY_VAR, $wp );
-	if ( 'poppy' === $well_known_var ) {
-		if ( $has_query_string ) {
-			return null;
-		}
-		if ( '' !== $raw_path && '/.well-known/poppy.json' !== substr( $raw_path, -23 ) ) {
-			return null;
-		}
-		return array(
-			'type'          => 'poppy',
-			'upstream_path' => '/.well-known/poppy.json',
-			'cache_route'   => 'poppy',
-		);
+	if ( '' !== $raw_path && ( '/' !== $raw_path[0] || ( strlen( $raw_path ) >= 2 && '/' === $raw_path[1] ) ) ) {
+		return null;
 	}
 
-	if ( 'oauth-protected-resource' === $well_known_var ) {
-		if ( '' !== $raw_path && '/.well-known/oauth-protected-resource' !== substr( $raw_path, -37 ) ) {
-			return null;
-		}
-		return array(
-			'type'          => 'oauth-protected-resource',
-			'upstream_path' => '',
-			'cache_route'   => '',
-		);
-	}
+	$normalized_ucp_path = ( strlen( $raw_path ) > 1 && '/' === substr( $raw_path, -1 ) )
+		? substr( $raw_path, 0, -1 )
+		: $raw_path;
 
-	if ( 1 === intval( brandagent_well_known_get_query_var( BRANDAGENT_UCP_QUERY_VAR, $wp ) ) ) {
+	if ( 1 === intval( brandagent_well_known_get_query_var( BRANDAGENT_UCP_QUERY_VAR, $wp ) )
+		&& ! brandagent_well_known_query_var_is_spoofed( BRANDAGENT_UCP_QUERY_VAR, $raw_request_uri )
+		&& ! brandagent_well_known_query_var_is_spoofed( BRANDAGENT_UCP_VERSION_QUERY_VAR, $raw_request_uri )
+	) {
 		$version = brandagent_well_known_get_query_var( BRANDAGENT_UCP_VERSION_QUERY_VAR, $wp );
 		$version = is_string( $version ) ? $version : '';
 		if ( '' === $version ) {
+			if ( '' !== $raw_path && '/.well-known/ucp' !== substr( $normalized_ucp_path, -16 ) ) {
+				return null;
+			}
 			return array(
 				'type'          => 'ucp',
 				'version'       => '',
 				'upstream_path' => '/.well-known/ucp',
-				'cache_route'   => 'ucp',
 			);
 		}
 		if ( in_array( $version, brandagent_ucp_supported_versions(), true ) ) {
+			$expected_suffix = '/.well-known/ucp/' . $version;
+			if ( '' !== $raw_path && $expected_suffix !== substr( $normalized_ucp_path, -strlen( $expected_suffix ) ) ) {
+				return null;
+			}
 			return array(
 				'type'          => 'ucp',
 				'version'       => $version,
 				'upstream_path' => '/.well-known/ucp/' . $version,
-				'cache_route'   => 'ucp_' . $version,
 			);
 		}
 		return null;
 	}
 
-	if ( '' === $raw_path || '/' !== $raw_path[0] || ( strlen( $raw_path ) >= 2 && '/' === $raw_path[1] ) ) {
+	if ( '' === $raw_path ) {
 		return null;
 	}
 
@@ -735,7 +735,6 @@ function brandagent_well_known_match_request( $wp = null ) {
 		return array(
 			'type'          => 'poppy',
 			'upstream_path' => '/.well-known/poppy.json',
-			'cache_route'   => 'poppy',
 		);
 	}
 
@@ -743,20 +742,14 @@ function brandagent_well_known_match_request( $wp = null ) {
 		return array(
 			'type'          => 'oauth-protected-resource',
 			'upstream_path' => '',
-			'cache_route'   => '',
 		);
 	}
-
-	$normalized_ucp_path = ( strlen( $raw_path ) > 1 && '/' === substr( $raw_path, -1 ) )
-		? substr( $raw_path, 0, -1 )
-		: $raw_path;
 
 	if ( '/.well-known/ucp' === $normalized_ucp_path ) {
 		return array(
 			'type'          => 'ucp',
 			'version'       => '',
 			'upstream_path' => '/.well-known/ucp',
-			'cache_route'   => 'ucp',
 		);
 	}
 
@@ -766,22 +759,11 @@ function brandagent_well_known_match_request( $wp = null ) {
 				'type'          => 'ucp',
 				'version'       => $version,
 				'upstream_path' => '/.well-known/ucp/' . $version,
-				'cache_route'   => 'ucp_' . $version,
 			);
 		}
 	}
 
 	return null;
-}
-
-/**
- * True when the current request matches a Brand Agents .well-known route.
- *
- * @param object|null $wp Optional WP instance passed to parse_request.
- * @return bool
- */
-function brandagent_ucp_is_request( $wp = null ) {
-	return null !== brandagent_well_known_match_request( $wp );
 }
 
 /**
@@ -947,129 +929,16 @@ function brandagent_well_known_get_serving_host() {
 }
 
 /**
- * Compute the WordPress transient key for a cached 200 discovery response.
- *
- * Uses a 38-character md5-based key so `_transient_timeout_<key>` fits within
- * WordPress 4.0's historical 64-character option_name column limit. Including
- * the resolved upstream URL binds the cache entry to the connected store
- * identity, backend environment, and development flight as well as the route
- * and serving host.
- *
- * @param string $route_key    Normalized discovery route key.
- * @param string $serving_host Serving host value.
- * @param string $upstream_url Resolved upstream manifest URL.
- * @return string
- */
-function brandagent_well_known_cache_key( $route_key, $serving_host, $upstream_url = '' ) {
-	return 'ba_wk_' . md5( $route_key . '|' . strtolower( (string) $serving_host ) . '|' . (string) $upstream_url );
-}
-
-/**
- * Store a 200 JSON discovery response in a short-lived transient and track its key.
- *
- * @param string               $cache_key Transient key.
- * @param array<string,string> $payload   Cached body and content_type.
- * @return void
- */
-function brandagent_well_known_cache_set( $cache_key, $payload ) {
-	set_transient( $cache_key, $payload, BRANDAGENT_WELL_KNOWN_CACHE_TTL );
-
-	$indexed_keys = get_transient( BRANDAGENT_WELL_KNOWN_CACHE_INDEX_TRANSIENT );
-	if ( ! is_array( $indexed_keys ) ) {
-		$indexed_keys = array();
-	}
-	if ( ! in_array( $cache_key, $indexed_keys, true ) ) {
-		$indexed_keys[] = $cache_key;
-		set_transient( BRANDAGENT_WELL_KNOWN_CACHE_INDEX_TRANSIENT, $indexed_keys, BRANDAGENT_WELL_KNOWN_CACHE_TTL );
-	}
-}
-
-/**
- * Invalidate all cached .well-known discovery transients for this site.
- *
- * Deletes both tracked transient keys and the full deterministic matrix of
- * supported routes x allowed serving hosts for the current upstream URLs so
- * invalidation works across database transients and external object caches
- * without touching wp_options.
- *
- * @return void
- */
-function brandagent_well_known_invalidate_cache() {
-	$keys = array();
-
-	$indexed_keys = get_transient( BRANDAGENT_WELL_KNOWN_CACHE_INDEX_TRANSIENT );
-	if ( is_array( $indexed_keys ) ) {
-		foreach ( $indexed_keys as $key ) {
-			if ( is_string( $key ) && '' !== $key ) {
-				$keys[ $key ] = true;
-			}
-		}
-	}
-
-	$route_paths = array(
-		'poppy' => '/.well-known/poppy.json',
-		'ucp'   => '/.well-known/ucp',
-	);
-	foreach ( brandagent_ucp_supported_versions() as $version ) {
-		$route_paths[ 'ucp_' . $version ] = '/.well-known/ucp/' . $version;
-	}
-
-	$hosts = brandagent_well_known_get_allowed_serving_hosts();
-	if ( empty( $hosts ) ) {
-		$hosts = array( '' );
-	}
-
-	foreach ( $route_paths as $route_key => $route_path ) {
-		$upstream_url = brandagent_ucp_build_upstream_url( $route_path );
-		foreach ( $hosts as $host ) {
-			$keys[ brandagent_well_known_cache_key( $route_key, $host, $upstream_url ) ] = true;
-		}
-	}
-
-	foreach ( array_keys( $keys ) as $cache_key ) {
-		delete_transient( $cache_key );
-	}
-	delete_transient( BRANDAGENT_WELL_KNOWN_CACHE_INDEX_TRANSIENT );
-}
-/**
- * Clear discovery caches and schedule a soft rewrite-rule refresh when the
- * Poppy/UCP 2026-08-25 feature flag changes.
- *
- * @return void
- */
-function brandagent_poppy_on_feature_flag_change() {
-	brandagent_well_known_invalidate_cache();
-	if ( function_exists( 'delete_option' ) ) {
-		delete_option( 'rewrite_rules' );
-	}
-}
-add_action( 'add_option_' . BRANDAGENT_UCP_BACKEND_BASE_URL_OPTION, 'brandagent_well_known_invalidate_cache' );
-add_action( 'update_option_' . BRANDAGENT_UCP_BACKEND_BASE_URL_OPTION, 'brandagent_well_known_invalidate_cache' );
-add_action( 'add_option_' . BRANDAGENT_UCP_DEVELOPMENT_FLIGHT_OPTION, 'brandagent_well_known_invalidate_cache' );
-add_action( 'update_option_' . BRANDAGENT_UCP_DEVELOPMENT_FLIGHT_OPTION, 'brandagent_well_known_invalidate_cache' );
-add_action( 'add_option_' . BRANDAGENT_POPPY_ENABLED_OPTION, 'brandagent_poppy_on_feature_flag_change' );
-add_action( 'update_option_' . BRANDAGENT_POPPY_ENABLED_OPTION, 'brandagent_poppy_on_feature_flag_change' );
-add_action( 'delete_option_' . BRANDAGENT_POPPY_ENABLED_OPTION, 'brandagent_poppy_on_feature_flag_change' );
-add_action( 'add_option_brandagent_connected_store_url', 'brandagent_well_known_invalidate_cache' );
-add_action( 'update_option_brandagent_connected_store_url', 'brandagent_well_known_invalidate_cache' );
-add_action( 'delete_option_brandagent_connected_store_url', 'brandagent_well_known_invalidate_cache' );
-
-/**
  * Whether the local connection can proxy UCP and Poppy discovery.
  *
- * When the Poppy/UCP 2026-08-25 feature flag is off (default), preserves the
- * legacy WooCommerce-only eligibility check. When enabled, gates on completed
- * Brand Agents onboarding (BAOauthSuccess == 1) so both connected WooCommerce
- * stores and connected plain WordPress sites are supported while the upstream
- * profile enforces canonical feature settings and platform capabilities.
+ * Gates on completed Brand Agents onboarding (BAOauthSuccess == 1) so both
+ * connected WooCommerce stores and connected plain WordPress sites are
+ * supported while the upstream profile enforces canonical feature settings
+ * and platform capabilities.
  *
  * @return bool
  */
 function brandagent_ucp_is_enabled() {
-	if ( ! brandagent_poppy_is_feature_enabled() && ! brandagent_is_woocommerce_store() ) {
-		return false;
-	}
-
 	return 1 === (int) get_option( 'BAOauthSuccess' );
 }
 
@@ -1147,89 +1016,28 @@ function brandagent_ucp_serve_not_found() {
 }
 
 /**
- * Proxy /.well-known/ucp using legacy (flag-off) behavior: WooCommerce-only,
- * Accept-only header, no transient cache, and Cache-Control: no-store.
- *
- * @return array<string, mixed> Response descriptor.
- */
-function brandagent_well_known_build_legacy_ucp_response() {
-	if ( ! brandagent_ucp_is_enabled() ) {
-		return brandagent_well_known_not_found_response();
-	}
-
-	$upstream_url = brandagent_ucp_build_upstream_url( '/.well-known/ucp' );
-	if ( empty( $upstream_url ) ) {
-		brandagent_log( 'BrandAgent UCP: no backend URL available; not serving the manifest' );
-		return brandagent_well_known_not_found_response();
-	}
-
-	// The destination can be supplied by an administrator for testing, so use
-	// WordPress's SSRF-safe request wrapper to reject unsafe hosts and redirects.
-	$response = wp_safe_remote_get(
-		$upstream_url,
-		array(
-			'timeout' => BRANDAGENT_UCP_TIMEOUT,
-			'headers' => array( 'Accept' => 'application/json' ),
-		)
-	);
-
-	if ( is_wp_error( $response ) ) {
-		brandagent_log(
-			'BrandAgent UCP: upstream request failed',
-			array( 'error' => $response->get_error_message() )
-		);
-		return brandagent_well_known_not_found_response();
-	}
-
-	$status_code = wp_remote_retrieve_response_code( $response );
-	$body        = wp_remote_retrieve_body( $response );
-
-	if ( 200 !== intval( $status_code ) ) {
-		brandagent_log(
-			'BrandAgent UCP: upstream did not return a manifest',
-			array( 'status' => $status_code )
-		);
-		return brandagent_well_known_not_found_response();
-	}
-
-	$content_type = wp_remote_retrieve_header( $response, 'content-type' );
-	if ( is_array( $content_type ) ) {
-		$content_type = reset( $content_type );
-	}
-	if ( ! is_string( $content_type ) || '' === trim( $content_type ) ) {
-		$content_type = 'application/json; charset=utf-8';
-	} else {
-		$content_type = str_replace( array( "\r", "\n" ), '', trim( $content_type ) );
-	}
-
-	return array(
-		'status'  => 200,
-		'nocache' => true,
-		'headers' => array(
-			'Content-Type'  => $content_type,
-			'Cache-Control' => 'no-store',
-		),
-		'body'    => $body,
-	);
-}
-
-/**
  * Resolve and prepare the HTTP response for a Brand Agents .well-known request.
  *
- * Returns null when the request does not match or should be yielded to a physical
- * file / normal WordPress handling.
+ * Matches legacy UCP's `parse_request` lifecycle for proxied discovery endpoints:
+ * - Returns null when the request does not match, for `oauth-protected-resource`
+ *   (whose unclaimed fallback 404 is deferred to late `template_redirect` so
+ *   third-party OAuth/MCP plugins can respond first), when a physical file exists,
+ *   or when `poppy.json` is requested on an unconnected site.
+ * - Returns clean 404 + no-store for `ucp` on unconnected sites (matching
+ *   master UCP), `poppy.json` on subdirectory installs, and upstream errors / 404s.
+ * - Returns 200 JSON + `Cache-Control: public, max-age=60` for valid upstream
+ *   manifests.
  *
  * @param object|null $wp Optional WP instance passed to parse_request.
- * @return array<string, mixed>|null Response descriptor, or null to return early.
+ * @return array<string, mixed>|null Response descriptor, or null to yield.
  */
 function brandagent_well_known_build_response( $wp = null ) {
 	$route = brandagent_well_known_match_request( $wp );
 	if ( null === $route ) {
+		if ( brandagent_ucp_matched_own_rewrite_rule( $wp ) ) {
+			return brandagent_well_known_not_found_response();
+		}
 		return null;
-	}
-
-	if ( ! brandagent_poppy_is_feature_enabled() ) {
-		return brandagent_well_known_build_legacy_ucp_response();
 	}
 
 	if ( 'poppy' === $route['type'] && brandagent_well_known_physical_file_exists( '.well-known/poppy.json' ) ) {
@@ -1237,16 +1045,16 @@ function brandagent_well_known_build_response( $wp = null ) {
 	}
 
 	if ( 'oauth-protected-resource' === $route['type'] ) {
-		if ( brandagent_well_known_physical_file_exists( '.well-known/oauth-protected-resource' ) ) {
-			return null;
-		}
-		if ( ! brandagent_ucp_is_enabled() ) {
-			return null;
-		}
-		return brandagent_well_known_not_found_response();
+		// Defer fallback 404 emission to late template_redirect (priority 99) so
+		// third-party OAuth/MCP plugins can serve their own metadata first,
+		// including when server-side Brand Agents publication is disabled.
+		return null;
 	}
 
 	if ( ! brandagent_ucp_is_enabled() ) {
+		if ( 'poppy' === $route['type'] ) {
+			return null;
+		}
 		return brandagent_well_known_not_found_response();
 	}
 
@@ -1260,27 +1068,7 @@ function brandagent_well_known_build_response( $wp = null ) {
 		return brandagent_well_known_not_found_response();
 	}
 
-	$serving_host = brandagent_well_known_get_serving_host();
-	$cache_key    = brandagent_well_known_cache_key( $route['cache_route'], $serving_host, $upstream_url );
-	$cached       = get_transient( $cache_key );
-	if ( is_array( $cached )
-		&& isset( $cached['body'], $cached['content_type'] )
-		&& is_string( $cached['body'] )
-		&& '' !== $cached['body']
-		&& is_string( $cached['content_type'] )
-		&& '' !== $cached['content_type']
-	) {
-		return array(
-			'status'  => 200,
-			'nocache' => false,
-			'headers' => array(
-				'Content-Type'  => $cached['content_type'],
-				'Cache-Control' => 'public, max-age=' . BRANDAGENT_WELL_KNOWN_CACHE_TTL,
-			),
-			'body'    => $cached['body'],
-		);
-	}
-
+	$serving_host    = brandagent_well_known_get_serving_host();
 	$request_headers = array(
 		'Accept'               => 'application/json',
 		'X-MSBA-Proxy-Version' => BRANDAGENT_WELL_KNOWN_PROXY_VERSION,
@@ -1353,14 +1141,6 @@ function brandagent_well_known_build_response( $wp = null ) {
 		$content_type = $media_type . '; charset=utf-8';
 	}
 
-	brandagent_well_known_cache_set(
-		$cache_key,
-		array(
-			'body'         => $body,
-			'content_type' => $content_type,
-		)
-	);
-
 	return array(
 		'status'  => 200,
 		'nocache' => false,
@@ -1375,33 +1155,16 @@ function brandagent_well_known_build_response( $wp = null ) {
 /**
  * Serve Brand Agents .well-known discovery endpoints by proxying the backend manifest.
  *
- * Hooked on `parse_request` so the response is emitted before WP loads template
- * machinery. When the store is not eligible, or the backend cannot be reached,
- * this sends a definitive 404 before WordPress can route an unknown path to the
- * site's front page.
+ * Hooked on `parse_request` (matching master UCP) so the response is emitted
+ * before WP loads template machinery. When a manifest is unavailable or the
+ * backend cannot be reached, sends a definitive 404 + no-store before WordPress
+ * can route an unknown path to the site's front page.
  *
  * @param object|null $wp Optional WP instance passed by parse_request.
  */
 function brandagent_ucp_maybe_serve( $wp = null ) {
 	$response = brandagent_well_known_build_response( $wp );
 	if ( null === $response ) {
-		// When the Poppy/UCP 2026-08-25 flag is on and a rewrite rule matched a strict
-		// .well-known route without a physical file that was rejected (e.g. query string,
-		// trailing slash, or ineligible oauth-protected-resource), mark it 404 so WP
-		// does not render the site homepage with HTTP 200. When the flag is off, never
-		// touch $wp->query_vars.
-		if ( brandagent_poppy_is_feature_enabled()
-			&& is_object( $wp ) && isset( $wp->query_vars ) && is_array( $wp->query_vars )
-			&& isset( $wp->query_vars[ BRANDAGENT_WELL_KNOWN_QUERY_VAR ] )
-		) {
-			$matched_var = $wp->query_vars[ BRANDAGENT_WELL_KNOWN_QUERY_VAR ];
-			$is_physical = ( 'poppy' === $matched_var && brandagent_well_known_physical_file_exists( '.well-known/poppy.json' ) )
-				|| ( 'oauth-protected-resource' === $matched_var && brandagent_well_known_physical_file_exists( '.well-known/oauth-protected-resource' ) );
-			if ( ! $is_physical && in_array( $matched_var, array( 'poppy', 'oauth-protected-resource' ), true ) ) {
-				unset( $wp->query_vars[ BRANDAGENT_WELL_KNOWN_QUERY_VAR ] );
-				$wp->query_vars['error'] = '404';
-			}
-		}
 		return;
 	}
 
@@ -1409,9 +1172,7 @@ function brandagent_ucp_maybe_serve( $wp = null ) {
 		brandagent_ucp_serve_not_found();
 	}
 
-	if ( ! empty( $response['nocache'] ) ) {
-		nocache_headers();
-	} elseif ( function_exists( 'header_remove' ) ) {
+	if ( function_exists( 'header_remove' ) ) {
 		header_remove( 'Cache-Control' );
 		header_remove( 'Pragma' );
 		header_remove( 'Expires' );
@@ -1426,3 +1187,202 @@ function brandagent_ucp_maybe_serve( $wp = null ) {
 	exit;
 }
 add_action( 'parse_request', 'brandagent_ucp_maybe_serve' );
+
+/**
+ * Whether a query var's effective value matches an externally supplied value
+ * from `$_POST`, `$_GET`, or the raw query string.
+ *
+ * @param string $name            Query var name.
+ * @param mixed  $value           Effective value from `$wp->query_vars`.
+ * @param string $raw_request_uri Optional raw REQUEST_URI value.
+ * @return bool
+ */
+function brandagent_well_known_query_var_matches_external_value( $name, $value, $raw_request_uri = '' ) {
+	$unslashed_value = wp_unslash( $value );
+
+	foreach ( array( isset( $_POST ) ? $_POST : null, isset( $_GET ) ? $_GET : null ) as $source ) { // phpcs:ignore WordPress.Security.NonceVerification.Missing,WordPress.Security.NonceVerification.Recommended -- Comparing effective query var values against request inputs only.
+		if ( is_array( $source ) && array_key_exists( $name, $source ) ) {
+			$external           = $source[ $name ];
+			$unslashed_external = wp_unslash( $external );
+			if ( $value === $external || $value === $unslashed_external || $unslashed_value === $unslashed_external ) {
+				return true;
+			}
+		}
+	}
+
+	$query_string = '';
+	if ( '' !== $raw_request_uri ) {
+		$query_pos = strpos( $raw_request_uri, '?' );
+		if ( false !== $query_pos ) {
+			$query_string = (string) substr( $raw_request_uri, $query_pos + 1 );
+		}
+	}
+	if ( '' === $query_string && isset( $_SERVER['QUERY_STRING'] ) && is_string( $_SERVER['QUERY_STRING'] ) ) {
+		$query_string = wp_unslash( $_SERVER['QUERY_STRING'] );
+	}
+
+	if ( '' !== $query_string ) {
+		$parsed = array();
+		parse_str( $query_string, $parsed );
+		if ( array_key_exists( $name, $parsed )
+			&& ( $value === $parsed[ $name ] || $unslashed_value === $parsed[ $name ] )
+		) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/**
+ * Whether `$wp->query_vars` contains any internally populated route query var
+ * rather than only public parameters supplied externally via `$_GET`, `$_POST`,
+ * or the raw query string.
+ *
+ * @param object|null $wp Optional WP instance (defaults to global $wp).
+ * @return bool
+ */
+function brandagent_oauth_protected_resource_has_route_query_vars( $wp = null ) {
+	if ( null === $wp && isset( $GLOBALS['wp'] ) && is_object( $GLOBALS['wp'] ) ) {
+		$wp = $GLOBALS['wp'];
+	}
+
+	if ( ! is_object( $wp ) || ! isset( $wp->query_vars ) || ! is_array( $wp->query_vars ) ) {
+		return false;
+	}
+
+	$matched_query_vars = array();
+	if ( isset( $wp->matched_query )
+		&& is_string( $wp->matched_query )
+		&& '' !== $wp->matched_query
+		&& 'brandagent_well_known=oauth-protected-resource' !== $wp->matched_query
+	) {
+		parse_str( $wp->matched_query, $matched_query_vars );
+	}
+
+	$raw_request_uri = isset( $_SERVER['REQUEST_URI'] ) && is_string( $_SERVER['REQUEST_URI'] )
+		? wp_unslash( $_SERVER['REQUEST_URI'] )
+		: '';
+
+	foreach ( $wp->query_vars as $query_var => $value ) {
+		if ( ! is_string( $query_var ) ) {
+			continue;
+		}
+		if ( array_key_exists( $query_var, $matched_query_vars ) && $matched_query_vars[ $query_var ] === $value ) {
+			return true;
+		}
+		if ( ! brandagent_well_known_query_var_matches_external_value( $query_var, $value, $raw_request_uri ) ) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/**
+ * Whether Clarity should suppress canonical redirects and emit a fallback empty
+ * 404 for an unclaimed `/.well-known/oauth-protected-resource` request.
+ *
+ * Evaluates after WordPress query resolution so physical files, rewrite/REST/
+ * query handlers, and earlier `template_redirect` (priority 0-98) OAuth/MCP
+ * plugins can respond first regardless of server-side Brand Agents publication
+ * state. On Plain permalinks, WordPress routes unrecognized `.well-known/*`
+ * paths to the homepage (`is_404() === false`) with empty `$wp->query_vars`;
+ * allow the fallback 404 there too unless an internal route query var claimed
+ * the request.
+ *
+ * @param object|null $wp Optional WP instance (defaults to global $wp).
+ * @return bool
+ */
+function brandagent_oauth_protected_resource_should_serve_not_found( $wp = null ) {
+	if ( null === $wp && isset( $GLOBALS['wp'] ) && is_object( $GLOBALS['wp'] ) ) {
+		$wp = $GLOBALS['wp'];
+	}
+
+	$route = brandagent_well_known_match_request( $wp );
+	if ( null === $route || 'oauth-protected-resource' !== $route['type'] ) {
+		return false;
+	}
+
+	if ( ! brandagent_ucp_is_enabled()
+		|| ! brandagent_well_known_is_root_install()
+		|| brandagent_well_known_physical_file_exists( '.well-known/oauth-protected-resource' )
+	) {
+		return false;
+	}
+
+	if ( function_exists( 'is_404' ) && is_404() ) {
+		return true;
+	}
+
+	// If a stale 0.10.41-0.10.42 top-priority oauth-protected-resource rewrite rule
+	// still matched in flight (e.g. object-cache race), WordPress clears is_404()
+	// and drops the removed brandagent_well_known query var leaving no internal
+	// route query vars. Third-party rewrite rules have their own matched_query and
+	// query vars and are left untouched.
+	if ( is_object( $wp )
+		&& isset( $wp->matched_rule )
+		&& '^\.well-known/oauth-protected-resource$' === $wp->matched_rule
+		&& isset( $wp->matched_query )
+		&& 'brandagent_well_known=oauth-protected-resource' === $wp->matched_query
+		&& isset( $wp->query_vars )
+		&& is_array( $wp->query_vars )
+		&& ! brandagent_oauth_protected_resource_has_route_query_vars( $wp )
+	) {
+		return true;
+	}
+
+	if ( '' === (string) get_option( 'permalink_structure', '' ) ) {
+		return ! brandagent_oauth_protected_resource_has_route_query_vars( $wp );
+	}
+
+	return false;
+}
+
+/**
+ * Suppress WordPress canonical redirects for unclaimed
+ * `/.well-known/oauth-protected-resource` requests so third-party
+ * `template_redirect` handlers can respond and unclaimed requests fall through
+ * to our clean 404 + no-store fallback.
+ *
+ * @param string|false $redirect_url Candidate canonical redirect URL.
+ * @return string|false
+ */
+function brandagent_oauth_protected_resource_suppress_redirect_canonical( $redirect_url ) {
+	if ( brandagent_oauth_protected_resource_should_serve_not_found() ) {
+		return false;
+	}
+
+	return $redirect_url;
+}
+add_filter( 'redirect_canonical', 'brandagent_oauth_protected_resource_suppress_redirect_canonical' );
+
+/**
+ * Suppress WordPress guessed-permalink 404 redirects for unclaimed
+ * `/.well-known/oauth-protected-resource` requests.
+ *
+ * @param bool $do_redirect Whether WordPress should guess a 404 redirect target.
+ * @return bool
+ */
+function brandagent_oauth_protected_resource_suppress_guess_404( $do_redirect ) {
+	if ( brandagent_oauth_protected_resource_should_serve_not_found() ) {
+		return false;
+	}
+
+	return $do_redirect;
+}
+add_filter( 'do_redirect_guess_404_permalink', 'brandagent_oauth_protected_resource_suppress_guess_404' );
+
+/**
+ * Emit a clean empty 404 + no-store fallback for unclaimed
+ * `/.well-known/oauth-protected-resource` requests after earlier
+ * `template_redirect` handlers (priority 0-98) have had a chance to respond.
+ */
+function brandagent_oauth_protected_resource_maybe_serve_not_found() {
+	if ( ! brandagent_oauth_protected_resource_should_serve_not_found() ) {
+		return;
+	}
+
+	brandagent_ucp_serve_not_found();
+}
+add_action( 'template_redirect', 'brandagent_oauth_protected_resource_maybe_serve_not_found', 99 );
